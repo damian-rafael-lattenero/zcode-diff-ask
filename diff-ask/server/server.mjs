@@ -2149,17 +2149,31 @@ function sendNotification(method, params) {
 // --branch carries per-file status, untracked, HEAD, upstream and ahead/behind
 // in ONE call; numstat stays because a content edit in an already-modified
 // file changes only the line counts (same XY, same hashes → same v2 record).
-// KNOWN BLIND SPOT (pre-existing, also in the old v1+numstat signature): a
-// surgical edit that preserves line counts changes NO signature input — no
-// notification fires. That is benign for notifications (the panel has its
-// refresh), but it is why the payload cache is keyed on the EVENT-driven
-// dirty flag instead of on this signature.
+// Content closure: a SURGICAL edit (same lines, same counts, same v2 record)
+// used to change NO signature input — no notification fired and the panel
+// showed a stale diff until something else moved (the blind spot behind the
+// cache bug and the flaky reload asserts). Closed with mtime:size digests of
+// the changed paths — sub-millisecond statSync per file, no extra spawns, no
+// content reads. Deleted-between-stat-and-hash paths are skipped; the next
+// settle re-hashes the settled state.
+const SIG_STAT_FILES = 250; // same bound as MAX_CONTENT_FILES — the diff cap
+const SIG_STAT_BYTES = 300_000; // CONTENT_LIMIT's byte twin, for big trees' safety
 async function signature() {
   const [v2, n] = await Promise.all([
     runGit(["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"]),
     runGit(["diff", "HEAD", "--numstat"]),
   ]);
-  return createHash("sha1").update(`${v2.out}\u0000${n.out}`).digest("hex");
+  const digest = createHash("sha1").update(`${v2.out}\u0000${n.out}`);
+  const { files } = parsePorcelainV2Z(v2.out);
+  for (const f of files.slice(0, SIG_STAT_FILES)) {
+    try {
+      const st = fs.statSync(path.join(activeWorkspace, f.path));
+      if (st.size <= SIG_STAT_BYTES) digest.update(`\u0000${f.path}\u0001${st.mtimeMs}:${st.size}`);
+    } catch {
+      /* vanished mid-settle — the next settle re-hashes the settled state */
+    }
+  }
+  return digest.digest("hex");
 }
 
 function onFsEvent(_evt, file) {

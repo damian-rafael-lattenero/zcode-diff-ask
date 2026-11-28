@@ -127,20 +127,38 @@ test("watcher: an external write → resources/updated notification", async () =
   let buf = "";
   let wakeAnswer = () => {};
   let wakeNotify = () => {};
+  let wakeSurgical = () => {};
   const answer = new Promise((r) => { wakeAnswer = r; });
   const notify = new Promise((r) => { wakeNotify = r; });
+  const surgical = new Promise((r) => { wakeSurgical = r; });
+  let sawNotify = false;
   server.stdout.on("data", (d) => {
     buf += d;
     for (const line of buf.split("\n")) {
       if (line.includes('"id":1')) wakeAnswer(true);
-      if (line.includes("notifications/resources/updated")) wakeNotify(true);
+      if (line.includes("notifications/resources/updated")) {
+        if (!sawNotify) {
+          sawNotify = true;
+          wakeNotify(true);
+        } else {
+          wakeSurgical(true); // the SECOND notification
+        }
+      }
     }
   });
   send({ jsonrpc: "2.0", id: 1, method: "resources/subscribe", params: { uri: "diff://workspace" } });
   await answer; // the watcher is ARMED — no boot guess
   fs.writeFileSync(path.join(repo, "doc.md"), CHANGED); // external change
   const got = await Promise.race([notify, new Promise((r) => setTimeout(() => r(false), 6000))]);
-  server.kill("SIGKILL");
   assert.equal(got, true, "the watcher notified the git signature change");
+  // Phase 2 — the surgical-edit blind spot (the cache bug's twin): a content
+  // edit that preserves status AND numstat (same line count) changed no
+  // signature input before, so NO second notification fired and the panel
+  // showed a stale diff until something else moved. mtime:size digests close
+  // it: the surgical edit must notify too.
+  fs.writeFileSync(path.join(repo, "doc.md"), CHANGED.replace("world", "planet"));
+  const got2 = await Promise.race([surgical, new Promise((r) => setTimeout(() => r(false), 6000))]);
+  server.kill("SIGKILL");
+  assert.equal(got2, true, "a content-only edit (same status, same numstat) also notifies");
   fs.rmSync(repo, { recursive: true, force: true });
 });
