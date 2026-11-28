@@ -633,6 +633,23 @@ export async function buildDiff({ includePatches = true, workspace = activeWorks
   };
 }
 
+// Workspace-diff payload cache: the signature is the SAME cheap 2-spawn check
+// the watcher already runs — when the tree hasn't changed since the last
+// build, serve the built payload instead of re-running the whole pipeline
+// (name-status + numstat + enrichment + patches). Keyed by the active
+// workspace too (the panel can switch it); errors are never cached, so a
+// transient git failure retries on the next read.
+let diffCache = { key: null, payload: null };
+// Exported for the unit tests (the panel-facing seam; buildDiff feeds it).
+export async function cachedWorkspaceDiff() {
+  const sig = await signature();
+  const key = `${activeWorkspace}\u0000${sig}`;
+  if (diffCache.key === key) return diffCache.payload;
+  const payload = await buildDiff();
+  if (!payload.error) diffCache = { key, payload };
+  return payload;
+}
+
 // --------------------------------------------------------------- turns (v2)
 // A TURN = one prompt→stop window of a ZCode session. The app's hook system
 // taps both boundaries into turn-events.jsonl (UserPromptSubmit writes
@@ -2346,7 +2363,7 @@ const RESOURCES = [
 function uriDiffData(uri) {
   const u = new URL(uri);
   if (u.protocol === "diff:") {
-    if (u.host === "workspace") return buildDiff();
+    if (u.host === "workspace") return cachedWorkspaceDiff();
     if (u.host === "turn") {
       const id = decodeURIComponent(u.pathname.replace(/^\/+/, ""));
       const sid = u.searchParams.get("sid") ?? "";
