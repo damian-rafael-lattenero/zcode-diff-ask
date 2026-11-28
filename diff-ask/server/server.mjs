@@ -85,7 +85,11 @@ const log = (...a) => process.stderr.write(`[diff-ask] ${a.join(" ")}\n`);
 
 export function runGit(args, { cwd = activeWorkspace, expectDiffExit = false, maxOut = Infinity, timeoutMs = GIT_TIMEOUT_MS } = {}) {
   return new Promise((resolve) => {
-    const p = spawn("git", ["-C", cwd, ...args], {
+    // --no-optional-locks on EVERY call (all call sites are reads): the
+    // default `git status`/`git diff` refreshes the index and takes
+    // .git/index.lock — mid-turn that fights the agent's own git for the
+    // lock and stalls the panel (the "gets slower the busier the turn" feel).
+    const p = spawn("git", ["-C", cwd, "--no-optional-locks", ...args], {
       stdio: ["ignore", "pipe", "pipe"],
     });
     let out = "";
@@ -162,6 +166,45 @@ export function parsePorcelainZ(out) {
     files.push(entry);
   }
   return files;
+}
+
+// `git status --porcelain=v2 --branch -z` (probed live 2026-11-28): every
+// record is NUL-terminated, including the `# branch.*` headers. Record types:
+// `1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>`, `2 ... <X><score> <path>` +
+// NUL + `<orig>` (the orig is the NEXT NUL token, no tab), `u ... <path>`,
+// `? <path>` (untracked). v2 uses '.' for "unchanged" where v1 uses ' ' —
+// the status letter prefers the worktree letter, skipping '.' records.
+export function parsePorcelainV2Z(out) {
+  const toks = out.split("\0");
+  if (toks.length && toks[toks.length - 1] === "") toks.pop(); // trailing NUL
+  const files = [];
+  let upstream = null;
+  let ahead = null;
+  let behind = null;
+  for (let i = 0; i < toks.length; i++) {
+    const rec = toks[i];
+    if (rec.startsWith("# branch.upstream ")) upstream = rec.slice(18);
+    else if (rec.startsWith("# branch.ab ")) {
+      const m = rec.match(/^# branch\.ab \+(\d+) -(\d+)$/);
+      if (m) {
+        ahead = Number(m[1]);
+        behind = Number(m[2]);
+      }
+    } else if (rec.startsWith("? ")) {
+      files.push({ status: "?", path: rec.slice(2) });
+    } else if (rec.startsWith("1 ") || rec.startsWith("2 ") || rec.startsWith("u ")) {
+      const fixed = rec[0] === "1" ? 8 : rec[0] === "2" ? 9 : 10; // fields before the path
+      const t = rec.split(" ");
+      if (t.length < fixed + 1) continue; // malformed record — skip, never guess
+      const xy = t[1];
+      const status = xy[1] !== "." ? xy[1] : xy[0];
+      if (status === ".") continue; // '..' reports nothing — shouldn't exist
+      const entry = { status, path: t.slice(fixed).join(" ") };
+      if (rec[0] === "2") entry.oldPath = toks[++i] ?? entry.path; // v1 parity: orig is the next NUL token
+      files.push(entry);
+    }
+  }
+  return { files, upstream, ahead, behind };
 }
 
 export function parseNameStatusZ(out) {
@@ -338,11 +381,6 @@ async function repoMeta(cwd) {
     branch: branchR.out.trim(),
     head: headR.out.trim(),
   };
-}
-
-async function resolveUpstream(cwd) {
-  const r = await runGit(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], { cwd });
-  return r.ok && r.out.trim() ? r.out.trim() : null;
 }
 
 // Changes the ACTIVE workspace (the panel's 📁 chip): validates that it exists
@@ -531,25 +569,26 @@ export async function buildDiff({ includePatches = true, workspace = activeWorks
 
   const base = "HEAD";
   const baseLabel = "HEAD";
-  const upstream = await resolveUpstream(ws);
+  // ONE porcelain=v2 --branch call carries status, untracked, upstream and
+  // ahead/behind — the resolveUpstream + rev-list pair it replaced cost two
+  // more spawns and a serial round trip per read.
+  const [nsR, v2R, numR] = await Promise.all([
+    runGit(["diff", "--name-status", "-z", "-M", base], { cwd: ws }),
+    runGit(["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"], { cwd: ws }),
+    runGit(["diff", "--numstat", "-M", base], { cwd: ws }),
+  ]);
+  const v2 = parsePorcelainV2Z(v2R.out);
+  const upstream = v2.upstream;
+  // Old payload contract: no upstream → ahead/behind keys stay ABSENT
+  // (undefined), they don't ride as nulls.
   let ahead;
   let behind;
   if (upstream) {
-    const c = await runGit(["rev-list", "--left-right", "--count", `${upstream}...HEAD`], { cwd: ws });
-    const m = c.out.trim().match(/^(\d+)\s+(\d+)$/);
-    if (m) {
-      behind = Number(m[1]);
-      ahead = Number(m[2]);
-    }
+    ahead = v2.ahead;
+    behind = v2.behind;
   }
-
-  const [nsR, stR, numR] = await Promise.all([
-    runGit(["diff", "--name-status", "-z", "-M", base], { cwd: ws }),
-    runGit(["status", "--porcelain=v1", "-z", "--untracked-files=all"], { cwd: ws }),
-    runGit(["diff", "--numstat", "-M", base], { cwd: ws }),
-  ]);
   const entries = parseNameStatusZ(nsR.out);
-  const untracked = parsePorcelainZ(stR.out).filter((f) => f.status === "?");
+  const untracked = v2.files.filter((f) => f.status === "?");
   const paths = new Set(entries.map((f) => f.path));
   for (const f of untracked) if (!paths.has(f.path)) entries.push({ ...f, patch: undefined });
 
@@ -2077,15 +2116,17 @@ function sendNotification(method, params) {
 }
 
 // The signature includes the upstream: a fetch that moves origin/* also changes
-// the working header's ↑/↓ chips and has to refresh the panel.
+// the working header's ↑/↓ chips and has to refresh the panel. Two spawns
+// (measured ~93 ms on a 19.5k-file repo vs ~267 ms with four): porcelain=v2
+// --branch carries per-file status, untracked, HEAD, upstream and ahead/behind
+// in ONE call; numstat stays because a content edit in an already-modified
+// file changes only the line counts (same XY, same hashes → same v2 record).
 async function signature() {
-  const [s, n, h, u] = await Promise.all([
-    runGit(["status", "--porcelain=v1", "-z", "--untracked-files=all"]),
+  const [v2, n] = await Promise.all([
+    runGit(["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"]),
     runGit(["diff", "HEAD", "--numstat"]),
-    runGit(["rev-parse", "HEAD"]),
-    runGit(["rev-parse", "@{upstream}"]),
   ]);
-  return createHash("sha1").update(`${s.out}\u0000${n.out}\u0000${h.out}\u0000${u.ok ? u.out : "-"}`).digest("hex");
+  return createHash("sha1").update(`${v2.out}\u0000${n.out}`).digest("hex");
 }
 
 function onFsEvent(_evt, file) {
