@@ -569,6 +569,47 @@ const waitPaint = async (rel, n) => {
   }
   return ok;
 };
+// The RENDER FENCE — the flake that wandered across sections (G/H/J/L): a
+// reactive refresh re-renders between locate and gesture and the gesture
+// lands on different rows than the ones located. The fence reads
+// __DA.renderTick (bumped by renderAll ONLY — painting frags never moves it).
+// freshLocate: re-locate while the render moves, then hand back coordinates
+// taken against a settled render. Safe for ACCUMULATING gestures (a blind
+// retry would double-paint the section's frag counts).
+const freshLocate = async (locateExpr, label, tries = 4) => {
+  let loc = null;
+  for (let i = 0; i < tries; i++) {
+    const tick0 = await evalJs("__DA.renderTick");
+    loc = await evalJs(locateExpr);
+    await pace(120); // a mid-flight refresh lands within a frame or two
+    const tick1 = await evalJs("__DA.renderTick");
+    if (loc && !loc.error && tick0 === tick1) return loc;
+    if (i < tries - 1) console.error(`    fence re-locate ${label}: render moved (tick ${tick0} → ${tick1})`);
+  }
+  return loc;
+};
+// fencedPaint: the FULL fence for single-paint gestures — locate, gesture,
+// wait for the paint, and redo the whole block (with a reset, when given) if
+// the render moved under it or the paint never landed.
+const fencedPaint = async ({ locateExpr, gesture, rel, n, painted, label, reset }) => {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0 && reset) await evalJs(reset);
+    const tick0 = await evalJs("__DA.renderTick");
+    const loc = await evalJs(locateExpr);
+    if (!loc || loc.error) {
+      if (attempt === 2) return { ok: false, loc };
+      await pace(250);
+      continue;
+    }
+    await gesture(loc);
+    const ok = painted ? await painted(loc) : await waitPaint(rel, n);
+    const tick1 = await evalJs("__DA.renderTick");
+    if (ok && tick0 === tick1) return { ok: true, loc };
+    if (attempt < 2) console.error(`    fence retry ${label}: painted=${ok} tick ${tick0} → ${tick1}`);
+    await pace(250);
+  }
+  return { ok: false };
+};
 // Settle: no bridge work in flight (panel busy counter off) AND the render
 // stopped changing across two frames. Used for NEGATIVE checks ("this must
 // NOT write") — the deadline is the only timer, and it returns the moment the
@@ -671,16 +712,22 @@ await quiesce();
 console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih: innerHeight, dpr: devicePixelRatio, pm: window.__pm, scrollY: document.getElementById("root").scrollTop})`)));
   // ============ A. doble-click en la palabra cambiada "singular" ============
   await expandFile(NOTES);
-  let loc = await evalJs(`__E2E.locate(${JSON.stringify(NOTES)}, "singular", "change-addition")`);
-  check(loc && !loc.error, "I locate the green row with 'singular'", loc?.error ?? "");
-  await dblclick((loc.left + loc.right) / 2, loc.y);
-  await waitPaint(NOTES, 1);
+  const paintA = await fencedPaint({
+    locateExpr: `__E2E.locate(${JSON.stringify(NOTES)}, "singular", "change-addition")`,
+    gesture: (loc) => dblclick((loc.left + loc.right) / 2, loc.y),
+    rel: NOTES,
+    n: 1,
+    label: "A singular",
+    reset: `__DA.fragSel.delete(${JSON.stringify(NOTES)})`,
+  });
+  check(paintA.ok, "I locate the green row with 'singular'", paintA.loc?.error ?? "");
+  let loc = paintA.loc;
   let frags = await evalJs(`__E2E.frags(${JSON.stringify(NOTES)})`);
   check(frags.length === 1 && frags[0].text === "singular", `double-click paints the exact word (frags: ${JSON.stringify(frags.map((f) => f.text))})`);
 
   await panelStable();
   // ============ B. drag izq→der de 3 letras "pai" de la palabra AGREGADA "painted" ============
-  loc = await evalJs(`__E2E.locate(${JSON.stringify(NOTES)}, "painted", "change-addition")`);
+  loc = await freshLocate(`__E2E.locate(${JSON.stringify(NOTES)}, "painted", "change-addition")`, "B painted");
   check(loc && !loc.error, "I locate the green row with 'painted'", loc?.error ?? "");
   await drag(loc.chars[0].left + 1, loc.y, loc.chars[2].right + 1.5, loc.y);
   await waitPaint(NOTES, 2);
@@ -709,20 +756,28 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
 
   await panelStable();
   // ============ D. drag DER→IZQ de 3 letras "cit" de "explicitly" ============
-  loc = await evalJs(`__E2E.locate(${JSON.stringify(NOTES)}, "explicitly", "change-addition")`);
-  check(loc && !loc.error, "I locate the green row with 'explicitly'", loc?.error ?? "");
 //   // right→left: from the center of the LAST letter to the center of the fifth
 //   // (starting 1.5px past the right edge was no man's land between
 //   // words: under system load the drag there selected nothing)
   // Forense (this check kept failing under load): WHO is really under the drag's
-  // start point, and what does the screen look like if it paints nothing.
-  if (loc && !loc.error) {
-    const dx = (loc.chars[9].left + loc.chars[9].right) / 2;
-    const under = await evalJs(`__E2E.rowAt(${JSON.stringify(NOTES)}, ${dx}, ${loc.y})`);
-    console.error("    D forense: start", JSON.stringify({ x: dx, y: loc.y, char9: loc.chars[9], under, active: (await evalJs(`document.activeElement?.className ?? ""`)) }));
-    await shot("04-pre-D.png");
-  }
-  await drag((loc.chars[9].left + loc.chars[9].right) / 2, loc.y, (loc.chars[5].left + loc.chars[5].right) / 2, loc.y);
+  // start point — it rides INSIDE the fence's gesture so it logs the exact
+  // coordinates the drag actually uses, per attempt.
+  const paintD = await fencedPaint({
+    locateExpr: `__E2E.locate(${JSON.stringify(NOTES)}, "explicitly", "change-addition")`,
+    gesture: async (loc) => {
+      const dx = (loc.chars[9].left + loc.chars[9].right) / 2;
+      const under = await evalJs(`__E2E.rowAt(${JSON.stringify(NOTES)}, ${dx}, ${loc.y})`);
+      console.error("    D forense: start", JSON.stringify({ x: dx, y: loc.y, char9: loc.chars[9], under, active: (await evalJs(`document.activeElement?.className ?? ""`)) }));
+      await shot("04-pre-D.png");
+      await drag(dx, loc.y, (loc.chars[5].left + loc.chars[5].right) / 2, loc.y);
+    },
+    rel: NOTES,
+    n: 1,
+    label: "D explicitly",
+    reset: `__DA.fragSel.delete(${JSON.stringify(NOTES)})`,
+  });
+  check(paintD.ok, "I locate the green row with 'explicitly'", paintD.loc?.error ?? "");
+  loc = paintD.loc;
   await waitPaint(NOTES, 1);
   frags = await evalJs(`__E2E.frags(${JSON.stringify(NOTES)})`);
   const cit = frags[0]?.text ?? "";
@@ -733,7 +788,7 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
 
   await panelStable();
   // ============ E. drag de UNA letra "m" de "simple" ============
-  loc = await evalJs(`__E2E.locate(${JSON.stringify(NOTES)}, "simple", "change-addition")`);
+  loc = await freshLocate(`__E2E.locate(${JSON.stringify(NOTES)}, "simple", "change-addition")`, "E simple");
   check(loc && !loc.error, "I locate the green row with 'simple'", loc?.error ?? "");
   await drag(loc.chars[2].left + 1, loc.y, loc.chars[2].right + 1.5, loc.y); // la "m" solita
   await waitPaint(NOTES, 2);
@@ -757,10 +812,19 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
 
   await panelStable();
 //   // ============ G. triple-click on the changed table row → whole line ============
-  loc = await evalJs(`__E2E.locate(${JSON.stringify(NOTES)}, "chosen", "change-addition")`);
-  check(loc && !loc.error, "I locate the green table row with 'chosen'", loc?.error ?? "");
-  await tripleclick((loc.left + loc.right) / 2, loc.y);
-  console.error(`    dragPath tras triple: ${JSON.stringify(await evalJs("(() => { const d = __DA.dragPath; return d ? { d: d.detail, x0: d.x0, y0: d.y0 } : null; })()"))}`);
+  const paintG = await fencedPaint({
+    locateExpr: `__E2E.locate(${JSON.stringify(NOTES)}, "chosen", "change-addition")`,
+    gesture: async (loc) => {
+      await tripleclick((loc.left + loc.right) / 2, loc.y);
+      console.error(`    dragPath tras triple: ${JSON.stringify(await evalJs("(() => { const d = __DA.dragPath; return d ? { d: d.detail, x0: d.x0, y0: d.y0 } : null; })()"))}`);
+    },
+    rel: NOTES,
+    n: 1,
+    label: "G chosen",
+    reset: `__DA.fragSel.delete(${JSON.stringify(NOTES)})`,
+  });
+  check(paintG.ok, "I locate the green table row with 'chosen'", paintG.loc?.error ?? "");
+  loc = paintG.loc;
   await waitPaint(NOTES, 1);
   frags = await evalJs(`__E2E.frags(${JSON.stringify(NOTES)})`);
 //   // the gesture IS click,click,click: the middle dblclick paints the word
@@ -776,10 +840,20 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
 
   await panelStable();
 //   // ============ H. word on a RED row (deleted line) → the line comes back ============
-  loc = await evalJs(`__E2E.locate(${JSON.stringify(NOTES)}, "second bullet", "change-deletion")`);
-  check(loc && !loc.error, "I locate the RED row with 'second bullet'", loc?.error ?? "");
-  const wordLoc = await evalJs(`__E2E.locate(${JSON.stringify(NOTES)}, "second", "change-deletion")`);
-  await dblclick((wordLoc.left + wordLoc.right) / 2, wordLoc.y);
+  const paintH = await fencedPaint({
+    locateExpr: `__E2E.locate(${JSON.stringify(NOTES)}, "second bullet", "change-deletion")`,
+    gesture: async (rowLoc) => {
+      if (!rowLoc || rowLoc.error) return;
+      const wordLoc = await evalJs(`__E2E.locate(${JSON.stringify(NOTES)}, "second", "change-deletion")`);
+      if (wordLoc && !wordLoc.error) await dblclick((wordLoc.left + wordLoc.right) / 2, wordLoc.y);
+    },
+    rel: NOTES,
+    n: 1,
+    label: "H second",
+    reset: `__DA.fragSel.delete(${JSON.stringify(NOTES)})`,
+  });
+  check(paintH.ok, "I locate the RED row with 'second bullet'", paintH.loc?.error ?? "");
+  loc = paintH.loc;
   await waitPaint(NOTES, 1);
   frags = await evalJs(`__E2E.frags(${JSON.stringify(NOTES)})`);
   check(frags.length === 1 && frags[0].text === "second", `double-click on the red row paints '${frags[0]?.text}'`);
@@ -791,11 +865,16 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
   await panelStable();
 //   // ============ I. gutter checkboxes (vertical drag) → line revert in server.ts ============
   await expandFile(SERVER_TS);
-  loc = await evalJs(`__E2E.locate(${JSON.stringify(SERVER_TS)}, '"ready"', "change-addition")`);
-  check(loc && !loc.error, "I locate the green row with \"ready\" in server.ts", loc?.error ?? "");
-  check(loc.gutterX, "I have the gutter coordinate");
-  await drag(loc.gutterX, loc.y, loc.gutterX + 2, loc.y + 9, 6);
-  await until(async () => (await evalJs(`__DA.boxSel.size`)) > 0);
+  const paintI = await fencedPaint({
+    locateExpr: `__E2E.locate(${JSON.stringify(SERVER_TS)}, '"ready"', "change-addition")`,
+    gesture: (loc) => drag(loc.gutterX, loc.y, loc.gutterX + 2, loc.y + 9, 6),
+    painted: async () => until(async () => (await evalJs(`__DA.boxSel.size`)) > 0, 3000),
+    label: "I gutter",
+    reset: `__DA.boxSel.clear()`,
+  });
+  check(paintI.ok, "I locate the green row with \"ready\" in server.ts", paintI.loc?.error ?? "");
+  loc = paintI.loc;
+  check(loc?.gutterX, "I have the gutter coordinate");
   await clickRevert();
   await waitDisk(SERVER_TS, (c) => c.includes('status: "running"'), "server.ts restored");
   check(readDisk(SERVER_TS).includes('status: "running"') && !readDisk(SERVER_TS).includes('"ready"'),
@@ -808,7 +887,7 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
 //   // rollback and it rolls back the 3 LINES" [translated]. Enter now IS the surgical ↩
 //   // shortcut, and painting a word of a 100% new line deletes ONLY the
 //   // word — the line stays (0.9.1 removed it whole).
-  loc = await evalJs(`__E2E.locate(${JSON.stringify(SERVER_TS)}, "/delta", "change-addition")`);
+  loc = await freshLocate(`__E2E.locate(${JSON.stringify(SERVER_TS)}, "/delta", "change-addition")`, "J /delta");
   if (!loc || loc.error) {
     // diagnostics: WHERE did /delta go — disk, diff data, or render?
     console.error("    diag disk /delta:", readDisk(SERVER_TS).includes("/delta"));
@@ -965,23 +1044,28 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
 
 //   // L1: TWO words on the SAME row — they coexist (before, the per-row filter
   // despintaba la primera al pintar la segunda)
-  loc = await evalJs(`__E2E.locate(${JSON.stringify(PARSER_PY)}, "Marker words:")`);
-  check(loc && !loc.error, "L1 I locate the Marker line", loc?.error ?? "");
-  await dblclick((loc.chars[2].left + loc.chars[2].right) / 2, loc.y); // "Marker"
-  await waitForExpr(`__E2E.frags(${JSON.stringify(PARSER_PY)}).length >= 1`, 4000);
-  await quiesce();
-  const locAlpha = await evalJs(`__E2E.locate(${JSON.stringify(PARSER_PY)}, "alpha (tokens)")`);
-  await dblclick((locAlpha.chars[2].left + locAlpha.chars[2].right) / 2, locAlpha.y); // "alpha"
-  await waitForExpr(`__E2E.frags(${JSON.stringify(PARSER_PY)}).length >= 2`, 4000);
-  await quiesce();
+  const paintL1 = await fencedPaint({
+    locateExpr: `__E2E.locate(${JSON.stringify(PARSER_PY)}, "Marker words:")`,
+    gesture: async (loc) => {
+      await dblclick((loc.chars[2].left + loc.chars[2].right) / 2, loc.y); // "Marker"
+      await waitForExpr(`__E2E.frags(${JSON.stringify(PARSER_PY)}).length >= 1`, 4000);
+      await quiesce();
+      const locAlpha = await freshLocate(`__E2E.locate(${JSON.stringify(PARSER_PY)}, "alpha (tokens)")`, "L1 alpha");
+      if (locAlpha && !locAlpha.error) await dblclick((locAlpha.chars[2].left + locAlpha.chars[2].right) / 2, locAlpha.y); // "alpha"
+    },
+    painted: async () => until(async () => (await evalJs(`__E2E.frags(${JSON.stringify(PARSER_PY)})`)).length >= 2, 4000),
+    label: "L1 Marker+alpha",
+    reset: `__DA.fragSel.delete(${JSON.stringify(PARSER_PY)})`,
+  });
+  check(paintL1.ok, "L1 I locate the Marker line", paintL1.loc?.error ?? "");
   let pf = await pFrags();
   check(pf.length === 2 && pf.some((f) => f.text === "Marker") && pf.some((f) => f.text === "alpha"),
     `L1: two words of the SAME row coexist (${JSON.stringify(pf.map((f) => f.text))})`);
 
 //   // L2: MULTI-LINE multi-word drag — from "render" to "join" (two rows)
-  const a2 = await evalJs(`__E2E.locate(${JSON.stringify(PARSER_PY)}, "def render(tokens):")`);
+  const a2 = await freshLocate(`__E2E.locate(${JSON.stringify(PARSER_PY)}, "def render(tokens):")`, "L2 render");
 //   // without re-scroll: locating join would move the rows and make a2 stale
-  const b2 = await evalJs(`__E2E.locate(${JSON.stringify(PARSER_PY)}, 'return " ".join', null, true)`);
+  const b2 = await freshLocate(`__E2E.locate(${JSON.stringify(PARSER_PY)}, 'return " ".join', null, true)`, "L2 join");
   check(a2 && !a2.error && b2 && !b2.error, "L2 I locate render and join", a2?.error ?? b2?.error ?? "");
   await drag((a2.chars[6].left + a2.chars[6].right) / 2, a2.y, b2.chars[b2.chars.length - 1].right + 1.5, b2.y);
   await waitForExpr(`__E2E.frags(${JSON.stringify(PARSER_PY)}).length >= 3`, 4000);
@@ -991,8 +1075,8 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
 
 //   // L4: SLOW (>1.5s) multi-line drag — the geometric gesture stays alive.
 //   // Fresh re-locate (L2 painted overlays; coordinates up to date).
-  const a4 = await evalJs(`__E2E.locate(${JSON.stringify(PARSER_PY)}, "def render(tokens):")`);
-  const b4 = await evalJs(`__E2E.locate(${JSON.stringify(PARSER_PY)}, 'return " ".join', null, true)`);
+  const a4 = await freshLocate(`__E2E.locate(${JSON.stringify(PARSER_PY)}, "def render(tokens):")`, "L4 render");
+  const b4 = await freshLocate(`__E2E.locate(${JSON.stringify(PARSER_PY)}, 'return " ".join', null, true)`, "L4 join");
   check(a4 && !a4.error && b4 && !b4.error, "L4 I re-locate render and join", a4?.error ?? b4?.error ?? "");
   await mouse.press((a4.chars[0].left + a4.chars[0].right) / 2, a4.y);
   for (let i = 1; i <= 8; i++) {
@@ -1118,21 +1202,32 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
 //   // painting the RED row's word = restoring: double-click on 'words' of
 //   // the RED row → old-side frag → the line goes back TO THE ORIGINAL and leaves the diff
   await evalJs(`__DA.fragSel.delete(${JSON.stringify(PARSER_PY)})`); // suelto las pintadas de L
-  const redLoc = await evalJs(`__E2E.locate(${JSON.stringify(PARSER_PY)}, "(words", "change-deletion")`);
-  check(redLoc && !redLoc.error, "I locate the word 'words' IN THE RED ROW", redLoc?.error ?? "");
+  const redPaint = await fencedPaint({
+    locateExpr: `__E2E.locate(${JSON.stringify(PARSER_PY)}, "(words", "change-deletion")`,
+    gesture: (redLoc) => drag(redLoc.chars[1].left, redLoc.y, redLoc.chars[2].right + 0.5, redLoc.y, 6), // "wo"
+    rel: PARSER_PY,
+    n: 1,
+    label: "M half-word",
+    reset: `__DA.fragSel.delete(${JSON.stringify(PARSER_PY)})`,
+  });
+  check(redPaint.ok, "I locate the word 'words' IN THE RED ROW", redPaint.loc?.error ?? "");
 //   // HALF a word of the red one restores nothing: the whole word must be painted
 //   // whole (mirror rule of the green surgery, surgical spec 0.9.14)
-  await drag(redLoc.chars[1].left, redLoc.y, redLoc.chars[2].right + 0.5, redLoc.y, 6); // "wo"
-  await waitPaint(PARSER_PY, 1);
   await evalJs("document.activeElement?.blur?.()");
   await cdp("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
   await cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
   await settle();
   check(readDisk(PARSER_PY).includes("alpha (tokens)") && (await evalJs(`__E2E.hasRowText(${JSON.stringify(PARSER_PY)}, "(tokens")`)),
     "half a word of the RED one restores nothing: the pair stays the same (noDiff)");
-  const redLoc2 = await evalJs(`__E2E.locate(${JSON.stringify(PARSER_PY)}, "(words", "change-deletion")`);
-  await dblclick((redLoc2.chars[2].left + redLoc2.chars[2].right) / 2, redLoc2.y);
-  await waitPaint(PARSER_PY, 1);
+  const redPaint2 = await fencedPaint({
+    locateExpr: `__E2E.locate(${JSON.stringify(PARSER_PY)}, "(words", "change-deletion")`,
+    gesture: (redLoc2) => dblclick((redLoc2.chars[2].left + redLoc2.chars[2].right) / 2, redLoc2.y),
+    rel: PARSER_PY,
+    n: 1,
+    label: "M words dblclick",
+    reset: `__DA.fragSel.delete(${JSON.stringify(PARSER_PY)})`,
+  });
+  check(redPaint2.ok, "double-click lands on the RED row", redPaint2.loc?.error ?? "");
   pf = await pFrags();
   check(pf.length === 1 && pf[0].text === "words", `double-click on the RED row paints the restore frag (${JSON.stringify(pf.map((f) => f.text))})`);
   await evalJs("document.activeElement?.blur?.()");
@@ -1369,10 +1464,16 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
 //   // CAREFUL: section M reverts the "Marker words:" line to HEAD and that row
 //   // leaves the diff, so Q anchors to an addition that is still alive: the
 //   // inserted `def render(tokens):` function (green row of parser.py).
-  const qLoc = await evalJs(`__E2E.locate(${JSON.stringify(PARSER_PY)}, "def render(tokens):")`);
-  check(qLoc && !qLoc.error, "Q: I locate a live parser.py row (def render)", qLoc?.error ?? "");
-  if (!qLoc || qLoc.error) throw new Error("Q: parser.py is not locatable — I cannot test the draft");
-  await dblclick((qLoc.chars[5].left + qLoc.chars[5].right) / 2, qLoc.y); // pintar "render"
+  const paintQ = await fencedPaint({
+    locateExpr: `__E2E.locate(${JSON.stringify(PARSER_PY)}, "def render(tokens):")`,
+    gesture: (qLoc) => dblclick((qLoc.chars[5].left + qLoc.chars[5].right) / 2, qLoc.y), // pintar "render"
+    rel: PARSER_PY,
+    n: 1,
+    label: "Q render",
+    reset: `__DA.fragSel.delete(${JSON.stringify(PARSER_PY)})`,
+  });
+  check(paintQ.ok, "Q: I locate a live parser.py row (def render)", paintQ.loc?.error ?? "");
+  if (!paintQ.ok) throw new Error("Q: parser.py is not locatable — I cannot test the draft");
   await waitPaint(PARSER_PY, 1);
   const qAsk = await waitForExpr(`(() => { const b = document.querySelector(".sel-pop button"); if (!b) return null; const r = b.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`, 4000);
   check(!!qAsk, "popup ＋ disponible para abrir el composer");
