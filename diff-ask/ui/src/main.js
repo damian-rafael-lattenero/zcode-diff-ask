@@ -26,7 +26,7 @@ import {
   esc, extractLines, rangeLabel, quoteFor, diffTotals, buildAskMessage,
   compressRuns, linesLabel, quoteForRanges, revertLines, revertFrags,
   changedWordRanges, mergedOffToNew, newRangeToMergedSegs, wordRanges,
-  anchorStillValid,
+  anchorStillValid, groupVisibility,
 } from "./lib.js";
 import { styleForLang, extOf, nameLangOf, langCounts } from "./lang-icons.js";
 
@@ -3199,30 +3199,27 @@ function turnFilesForDisplay(files) {
   return out;
 }
 
-// Hide the file sections under collapsed group headers (repo AND folder
-// heads walk the siblings; a collapsed repo head hides its folder heads too).
+// Hide the rows under collapsed group headers (repo AND folder heads). The
+// DECISION is pure — lib.js groupVisibility, laws in tests/lib.test.mjs —
+// this edge only reads the DOM order and writes display. (0.15.3: the old
+// inline walk left `group` null past a collapsed repo's hidden folder heads,
+// so the repo's FILES stayed visible — clicking the parent collapsed the
+// headers but never the children.)
 function applyGroupCollapse(root) {
-  let hideAll = false; // a collapsed repo head hides its folders too
-  let group = null;
-  for (const el of root.children) {
-    if (el.classList?.contains("turn-repo-head")) {
-      hideAll = collapsedGroups.has(el.dataset.group ?? "");
-      group = null;
-      el.style.display = "";
-      continue;
-    }
-    if (el.classList?.contains("turn-folder-head")) {
-      if (hideAll) {
-        el.style.display = "none";
-        continue;
-      }
-      el.style.display = "";
-      group = el.dataset.group ?? null;
-      continue;
-    }
-    if (el.classList?.contains("file"))
-      el.style.display = group !== null && collapsedGroups.has(group) ? "none" : "";
-  }
+  const rows = [...root.children]
+    .filter((el) =>
+      el.classList?.contains("turn-repo-head") ||
+      el.classList?.contains("turn-folder-head") ||
+      el.classList?.contains("file"))
+    .map((el) => ({
+      kind: el.classList.contains("turn-repo-head")
+        ? "repo"
+        : el.classList.contains("turn-folder-head") ? "folder" : "file",
+      key: el.dataset.group ?? null,
+      el,
+    }));
+  const visible = groupVisibility(rows.map(({ kind, key }) => ({ kind, key })), collapsedGroups);
+  rows.forEach(({ el }, i) => { el.style.display = visible[i] ? "" : "none"; });
 }
 
 // ------------------------------------------------- lazy file content (0.11.0)

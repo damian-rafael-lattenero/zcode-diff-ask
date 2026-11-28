@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   esc, extractLines, rangeLabel, quoteFor, diffTotals, buildAskMessage,
   compressRuns, linesLabel, quoteForRanges, revertLines, anchorStillValid,
+  groupVisibility,
 } from "../diff-ask/ui/src/lib.js";
 
 const PATCH = [
@@ -240,4 +241,58 @@ test("anchorStillValid: an edited line invalidates the ask (16/11 rule)", () => 
   assert.equal(anchorStillValid([], "anything"), true);
   assert.equal(anchorStillValid(null, "anything"), true);
   assert.equal(anchorStillValid(["a"], null), false);
+});
+
+// ---- groupVisibility: the turns-view fold (0.15.3) ----
+const fold = (entries, collapsed) => groupVisibility(entries, collapsed);
+const R = (key) => ({ kind: "repo", key });
+const F = (key) => ({ kind: "folder", key });
+const FILE = () => ({ kind: "file", key: null });
+
+test("groupVisibility: nothing collapsed — every row visible (working mode included)", () => {
+  assert.deepEqual(fold([R("a"), F("a:"), FILE(), FILE()], new Set()), [true, true, true, true]);
+  assert.deepEqual(fold([FILE(), FILE()], new Set()), [true, true]);
+  assert.deepEqual(fold([], new Set()), []);
+});
+
+test("groupVisibility: THE PARENT'S CLICK hides ALL its children — a collapsed repo hides its folder heads AND its files until the next repo head", () => {
+  const entries = [R("repoA"), F("repoA:src"), FILE(), FILE(), F("repoA:tests"), FILE(), R("repoB"), F("repoB:docs"), FILE()];
+  assert.deepEqual(fold(entries, new Set(["repoA"])), [
+    true,  // repoA head: heads always show
+    false, // its folder head
+    false, false, // its files
+    false, // its second folder head
+    false, // its last file
+    true,  // repoB head
+    true,  // repoB's folder head and file: the NEXT group is untouched
+    true,
+  ]);
+});
+
+test("groupVisibility: a collapsed folder hides only ITS files — sibling folders keep theirs", () => {
+  const entries = [R("a"), F("a:src"), FILE(), F("a:tests"), FILE(), FILE()];
+  assert.deepEqual(fold(entries, new Set(["a:src"])), [
+    true, true, // heads
+    false,      // src's file
+    true,       // tests head
+    true, true, // tests' files
+  ]);
+});
+
+test("groupVisibility: the repo's collapse wins over an open folder — no leak through folders", () => {
+  const entries = [R("a"), F("a:src"), FILE(), R("b"), F("b:x"), FILE()];
+  // repo b collapsed even though its folder is open:
+  assert.deepEqual(fold(entries, new Set(["b"])), [true, true, true, true, false, false]);
+  // BOTH collapsed: everything under b hidden either way
+  assert.deepEqual(fold(entries, new Set(["b", "b:x"])), [true, true, true, true, false, false]);
+});
+
+test("groupVisibility: re-expanding the parent restores every child exactly as the folder state left it", () => {
+  const entries = [R("a"), F("a:src"), FILE(), F("a:tests"), FILE()];
+  // folder src collapsed, repo expanded → src's files hidden only
+  assert.deepEqual(fold(entries, new Set(["a:src"])), [true, true, false, true, true]);
+  // now the PARENT collapses: everything goes (folder state is not consulted for the repo's own children)
+  assert.deepEqual(fold(entries, new Set(["a", "a:src"])), [true, false, false, false, false]);
+  // parent re-opens: back to the folder-level fold, nothing lost
+  assert.deepEqual(fold(entries, new Set(["a:src"])), [true, true, false, true, true]);
 });

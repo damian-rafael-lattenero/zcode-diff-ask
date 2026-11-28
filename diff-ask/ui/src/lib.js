@@ -681,3 +681,24 @@ export function restoreOldWords(afterLine, beforeLine, sels) {
   }
   return changed ? { line: out } : { noChange: true };
 }
+
+// Visibility of the turns view's rows under collapsible group heads (pure —
+// laws in tests/lib.test.mjs; main.js's applyGroupCollapse is the DOM edge
+// that feeds it root.children and writes display). entries: DOM order, each
+// { kind: "repo" | "folder" | "file", key } — heads carry their
+// collapsedGroups key, files need none. collapsed: Set of head keys.
+// Denotation:
+//   - a repo head is ALWAYS visible; collapsed → EVERYTHING under it hides
+//     (folder heads included) until the next repo head;
+//   - a folder head is visible iff its repo is open; it governs the files
+//     after it until the next head;
+//   - a file hides iff its repo is collapsed OR its folder is collapsed.
+export function groupVisibility(entries, collapsed) {
+  let repoOpen = true;
+  let folderOpen = true;
+  return entries.map((e) => {
+    if (e.kind === "repo") { repoOpen = !collapsed.has(e.key); folderOpen = true; return true; }
+    if (e.kind === "folder") { folderOpen = !collapsed.has(e.key); return repoOpen; }
+    return repoOpen && folderOpen;
+  });
+}

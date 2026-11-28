@@ -1878,6 +1878,61 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
   const foldersU = await evalJs(`[...document.querySelectorAll(".turn-folder-head")].map((h) => h.querySelector(".tfh-label")?.textContent)`);
   check((foldersU ?? []).includes("tests/diffs") && (foldersU ?? []).includes("(root)"),
     `U: sub-encabezados de carpeta por grupo (${JSON.stringify(foldersU)})`);
+  // U3 (0.15.3) — THE GROUP FOLD: clicking the PARENT (repo head) collapses
+  // ALL its children (folder heads + files); clicking again brings every
+  // child back. The old walk left `group` null past a collapsed repo's
+  // hidden folder heads, so the FILES stayed visible — the headers folded,
+  // the children never did.
+  const groupU = `(() => {
+    const kids = [...document.getElementById("root").children];
+    let seen = false;
+    const group = [];
+    for (const k of kids) {
+      if (k.classList?.contains("turn-repo-head")) { if (seen) break; seen = true; continue; }
+      if (seen) group.push(k);
+    }
+    return {
+      folders: group.filter((k) => k.classList?.contains("turn-folder-head")).length,
+      files: group.filter((k) => k.classList?.contains("file")).length,
+      hidden: group.filter((k) => k.style.display === "none").length,
+      chev: document.querySelector(".turn-repo-head .trh-chev")?.textContent ?? null,
+    };
+  })()`;
+  const gBefore = await evalJs(groupU);
+  check(gBefore.files > 0 && gBefore.folders > 0 && gBefore.hidden === 0,
+    `U3: the first group starts expanded (${gBefore.folders} folder heads, ${gBefore.files} files, 0 hidden)`);
+  await evalJs(`document.querySelector(".turn-repo-head").click()`);
+  const gFolded = await evalJs(groupU);
+  check(gFolded.chev === "▸" && gFolded.hidden === gFolded.folders + gFolded.files,
+    `U3: clicking the PARENT collapses ALL its children (${gFolded.hidden}/${gFolded.folders + gFolded.files} hidden, chev ${gFolded.chev})`);
+  await evalJs(`document.querySelector(".turn-repo-head").click()`);
+  const gBack = await evalJs(groupU);
+  check(gBack.chev === "▾" && gBack.hidden === 0,
+    `U3: clicking it again expands the whole group back (chev ${gBack.chev}, hidden ${gBack.hidden})`);
+  // The CHILD-level fold: a folder head hides ITS OWN files only — the repo
+  // head, the other folder heads and THEIR files all stay visible.
+  const folderRunU = `(() => {
+    const kids = [...document.getElementById("root").children];
+    const i = kids.findIndex((k) => k.classList?.contains("turn-folder-head"));
+    const run = [];
+    for (let j = i + 1; j < kids.length; j++) {
+      if (kids[j].classList?.contains("turn-folder-head") || kids[j].classList?.contains("turn-repo-head")) break;
+      run.push(kids[j]);
+    }
+    const all = kids.filter((k) => k.classList?.contains("file"));
+    return {
+      total: run.length,
+      hidden: run.filter((k) => k.style.display === "none").length,
+      hiddenAllFiles: all.filter((k) => k.style.display === "none").length,
+    };
+  })()`;
+  await evalJs(`document.querySelector(".turn-folder-head").click()`);
+  const fFolded = await evalJs(folderRunU);
+  check(fFolded.total > 0 && fFolded.hidden === fFolded.total && fFolded.hiddenAllFiles === fFolded.total,
+    `U3: clicking a FOLDER head hides ITS OWN files only (${fFolded.hidden}/${fFolded.total} of its run; nothing else hidden)`);
+  await evalJs(`document.querySelector(".turn-folder-head").click()`);
+  const fBack = await evalJs(folderRunU);
+  check(fBack.hidden === 0, `U3: the folder head click brings its files back (hidden ${fBack.hidden})`);
   await shot("20-turns-two-repos.png");
 
   // U2 (0.14.1) — same-tab re-entry means THE LAST TURN. With a turn opened
