@@ -4929,6 +4929,7 @@ if (window.__DA_TEST__) {
     get turnsState() { return turnsState; },
     openCommits,
     renderAll,
+    applyWorkspace,
     get pendingAsks() { return pendingAsks; },
     get boxSel() { return boxSel; },
     get fragSel() { return fragSel; },

@@ -79,7 +79,9 @@ try {
   /* fall back to the constants above */
 }
 
-const log = (...a) => process.stderr.write(`[diff-ask] ${a.join(" ")}\n`);
+// Non-blocking stderr logging (see makeFdWriter): a client that stops draining
+// stderr must never freeze the server either.
+const log = (...a) => writeStderr(`[diff-ask] ${a.join(" ")}\n`);
 
 // ---------------------------------------------------------------- git
 
@@ -2138,7 +2140,7 @@ let lastSig = null;
 let treeDirty = true;
 
 function sendNotification(method, params) {
-  process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
+  writeStdout(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
 }
 
 // The signature includes the upstream: a fetch that moves origin/* also changes
@@ -2203,8 +2205,51 @@ function ensureWatchers() {
 
 // ------------------------------------------------------------- MCP core
 
+// Non-blocking, ORDERED stdio writers. process.stdout on a POSIX pipe is
+// SYNCHRONOUS — when the client pauses draining (its event loop busy on a
+// megabyte payload), the OS pipe fills and the next write BLOCKS THIS EVENT
+// LOOP FOREVER: the server freezes alive-but-deaf, every later request
+// received-but-unanswered (measured live: `req #32 → list_git_projects`
+// never answered after a backpressure streak on the big diff reads). Raw
+// fs.write alone is async but unordered across the threadpool (two big writes
+// can interleave and corrupt the JSONL stream), so each fd gets a SERIALIZED
+// writer: one in-flight write at a time, the loop never blocks, an EPIPE from
+// a dead client lands in the callback instead of killing the process, and the
+// queue is bounded so a wedged client degrades honestly instead of eating RAM.
+function makeFdWriter(fd, onDrop) {
+  const queue = [];
+  let bytes = 0;
+  let draining = false;
+  const MAX_QUEUED = 64 * 1024 * 1024;
+  return (str) => {
+    if (draining && bytes > MAX_QUEUED) {
+      onDrop?.();
+      return; // wedged client: drop rather than grow unbounded
+    }
+    queue.push(Buffer.from(str));
+    bytes += Buffer.byteLength(str);
+    if (!draining) drain();
+  };
+  function drain() {
+    const buf = queue.shift();
+    if (buf === undefined) {
+      draining = false;
+      return;
+    }
+    bytes -= buf.length;
+    draining = true;
+    fs.write(fd, buf, (err) => {
+      if (err) onDrop?.(err);
+      drain();
+    });
+  }
+}
+
+const writeStdout = makeFdWriter(1, () => {});
+const writeStderr = makeFdWriter(2, () => {});
+
 function send(msg) {
-  process.stdout.write(`${JSON.stringify(msg)}\n`);
+  writeStdout(`${JSON.stringify(msg)}\n`);
 }
 
 const TOOLS = [

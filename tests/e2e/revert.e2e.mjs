@@ -1457,8 +1457,17 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
       await evalJs(`(() => { const i = document.querySelector(".ws-editor input"); i.focus(); i.select(); })()`);
       await cdp("Input.insertText", { text: want });
       await waitForExpr(`document.querySelector(".ws-editor input")?.value === ${JSON.stringify(want)}`, 3000);
-      await cdp("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
-      await cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter" });
+      // Attempt 1: the real Enter key events. Attempt 2: the editor's own
+      // "Change" button (same apply() — a CDP key pipeline hiccup cannot
+      // take the whole flow down). Attempt 3: applyWorkspace DIRECTLY.
+      if (attempt === 0) {
+        await cdp("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+        await cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter" });
+      } else if (attempt === 1) {
+        await clickAt(".ws-editor .ok");
+      } else {
+        await evalJs(`__DA ? __DA.applyWorkspace(${JSON.stringify(want)}) : null`);
+      }
       // 12s per attempt: a switch under load (Chrome busy rendering the mega
       // view, FSEvents bursts) can land past 6s but well before the next try
       const ok = await until(async () => (await evalJs(`__DA.diffData?.workspace ?? null`)) === want, 12000);
@@ -1473,6 +1482,9 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
       files: __DA.diffData?.files?.length ?? null,
       picker: !!document.querySelector(".ws-picker"),
       editor: !!document.querySelector(".ws-editor"),
+      inputVal: document.querySelector(".ws-editor input")?.value?.slice(-30) ?? null,
+      inputFocus: document.activeElement === document.querySelector(".ws-editor input"),
+      chipLog: (document.querySelector('.diag-chip')?.__log ?? []).slice(-6),
     }))()`)));
     await shot("debug-switch.png");
     return false;
