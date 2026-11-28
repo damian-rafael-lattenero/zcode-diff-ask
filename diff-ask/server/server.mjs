@@ -19,6 +19,7 @@
 // upstream), push notifications/resources/updated. No polling anywhere.
 
 import { spawn } from "node:child_process";
+import net from "node:net";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -79,8 +80,8 @@ try {
   /* fall back to the constants above */
 }
 
-// Non-blocking stderr logging (see makeFdWriter): a client that stops draining
-// stderr must never freeze the server either.
+// Non-blocking stderr logging (see the WriteStreams above): a client that
+// stops draining stderr must never freeze the server either.
 const log = (...a) => writeStderr(`[diff-ask] ${a.join(" ")}\n`);
 
 // ---------------------------------------------------------------- git
@@ -2219,48 +2220,44 @@ function ensureWatchers() {
 
 // ------------------------------------------------------------- MCP core
 
-// Non-blocking, ORDERED stdio writers. process.stdout on a POSIX pipe is
-// SYNCHRONOUS — when the client pauses draining (its event loop busy on a
-// megabyte payload), the OS pipe fills and the next write BLOCKS THIS EVENT
-// LOOP FOREVER: the server freezes alive-but-deaf, every later request
-// received-but-unanswered (measured live: `req #32 → list_git_projects`
-// never answered after a backpressure streak on the big diff reads). Raw
-// fs.write alone is async but unordered across the threadpool (two big writes
-// can interleave and corrupt the JSONL stream), so each fd gets a SERIALIZED
-// writer: one in-flight write at a time, the loop never blocks, an EPIPE from
-// a dead client lands in the callback instead of killing the process, and the
-// queue is bounded so a wedged client degrades honestly instead of eating RAM.
-function makeFdWriter(fd, onDrop) {
-  const queue = [];
-  let bytes = 0;
-  let draining = false;
-  const MAX_QUEUED = 64 * 1024 * 1024;
-  return (str) => {
-    if (draining && bytes > MAX_QUEUED) {
-      onDrop?.();
-      return; // wedged client: drop rather than grow unbounded
-    }
-    queue.push(Buffer.from(str));
-    bytes += Buffer.byteLength(str);
-    if (!draining) drain();
-  };
-  function drain() {
-    const buf = queue.shift();
-    if (buf === undefined) {
-      draining = false;
-      return;
-    }
-    bytes -= buf.length;
-    draining = true;
-    fs.write(fd, buf, (err) => {
-      if (err) onDrop?.(err);
-      drain();
-    });
+// Non-blocking, ORDERED stdio writers, picked by fd type — three hazards
+// measured live shaped this, and no single writer survives all of them:
+// (1) process.stdout on a POSIX pipe is SYNCHRONOUS — a client that pauses
+//     draining (busy on a megabyte payload) fills the OS pipe and the next
+//     write BLOCKS THIS EVENT LOOP FOREVER: the server freezes alive-but-deaf
+//     (`req #32 → list_git_projects` never answered after a backpressure
+//     streak on the big diff reads).
+// (2) Threadpool writes (fs.write / fs.createWriteStream over a pipe fd)
+//     NEVER DRAIN in the plugin-host's Helper process: Electron leaves the
+//     stdio pipe NON-BLOCKING, a 4.25 MB response fills the pipe, the write
+//     gets EAGAIN, and a threadpool-written fd has no poller to learn when
+//     the pipe frees — the response sat buffered forever and the panel's
+//     ui:// read timed out ("request timed out", measured through the exact
+//     __zcode-plugin-host spawn).
+// (3) net.Socket over a fd that is NOT a pipe wedges the whole server:
+//     with stderr "ignore" (fd 2 = /dev/null, a character device) even the
+//     initialize answer never arrived (measured).
+// So: PIPES (FIFO/socket) → net.Socket, which rides libuv's event-loop pipe
+// machinery — kqueue-driven, EAGAIN-aware (waits for writability, retries),
+// ordered, backpressured, correct on both blocking and non-blocking pipes.
+// CHARACTER DEVICES and FILES (/dev/null, TTYs, redirected logs) → the
+// process stream: those writes complete immediately, never block the loop
+// meaningfully, and net.Socket would wedge on them (hazard 3).
+function makeStdWriter(fd, fallback) {
+  let kind = "sync";
+  try {
+    kind = fs.fstatSync(fd).isFIFO() || fs.fstatSync(fd).isSocket() ? "pipe" : "char";
+  } catch {
+    /* fstat failed — fall back to the process stream */
   }
+  if (kind !== "pipe") return fallback; // char devices and files: sync writes are safe and instant there
+  const sock = new net.Socket({ fd, readable: false, writable: true });
+  sock.on("error", () => {}); // a dead client (EPIPE) must not kill the server
+  return (str) => sock.write(str);
 }
 
-const writeStdout = makeFdWriter(1, () => {});
-const writeStderr = makeFdWriter(2, () => {});
+const writeStdout = makeStdWriter(1, (str) => process.stdout.write(str));
+const writeStderr = makeStdWriter(2, (str) => process.stderr.write(str));
 
 function send(msg) {
   writeStdout(`${JSON.stringify(msg)}\n`);
