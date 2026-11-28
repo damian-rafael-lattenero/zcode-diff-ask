@@ -1809,7 +1809,7 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
   await evalJs(`document.querySelector(".header .back")?.click()`); // ← Turns: the list
   const rowU = await waitForExpr(`(() => {
     const rows = [...document.querySelectorAll(".turn-row")];
-    const row = rows.find((r) => (r.textContent ?? "").includes("dos repos"));
+    const row = rows.find((r) => (r.textContent ?? "").includes("two repos"));
     if (!row) return null;
     const r = row.getBoundingClientRect();
     return { x: r.left + r.width / 2, y: r.top + r.height / 2, text: row.textContent.slice(0, 120) };
@@ -1972,7 +1972,7 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
       empty: document.querySelector(".state")?.textContent?.slice(0, 60) ?? null,
     }))()`)));
   check((pageV?.rows ?? 0) === 10, `V: the turns list pages TEN at a time (${pageV?.rows} rows)`);
-  check(pageV?.more && /10 turns/.test(pageV.moreTitle ?? ""), `V: the "…" loads 10 at a time (${JSON.stringify(pageV?.moreTitle)})`);
+  check(pageV?.more && /10 (more )?turns/.test(pageV.moreTitle ?? ""), `V: the "…" loads 10 at a time (${JSON.stringify(pageV?.moreTitle)})`);
 
   // V5 — two CONTENT turns, then pick A → back → pick B: both must render
   // their sections (0.10.4 reconciliation vs stale entries; report 22/11:
@@ -2057,7 +2057,7 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
       "W: the panel task's view does NOT see the foreign turn (scoped)");
     // …but the recording HAPPENED: the other task's own scoped read sees it.
     const own = await postTool("list_turns", {}, { "com.zcode/request-context": { session_id: "e2e-w-work" } });
-    check(JSON.stringify(own).includes("W turn of the OTHER task") && JSON.stringify(own).includes("W work done"),
+    check(JSON.stringify(own).includes("W turn of the OTHER task") && JSON.stringify(own).includes("W trabajo hecho"),
       "W: the other task's turn WAS RECORDED despite the foreign sticky sid (the live regression)");
     // and the panel's explicit-scope read (turn://list?sid=) pins its task
     // even with the server's sticky elsewhere.
