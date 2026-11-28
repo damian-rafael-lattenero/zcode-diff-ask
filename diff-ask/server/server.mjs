@@ -633,20 +633,25 @@ export async function buildDiff({ includePatches = true, workspace = activeWorks
   };
 }
 
-// Workspace-diff payload cache: the signature is the SAME cheap 2-spawn check
-// the watcher already runs — when the tree hasn't changed since the last
-// build, serve the built payload instead of re-running the whole pipeline
-// (name-status + numstat + enrichment + patches). Keyed by the active
-// workspace too (the panel can switch it); errors are never cached, so a
-// transient git failure retries on the next read.
+// Workspace-diff payload cache: an unchanged tree serves the built payload
+// instead of re-running the whole pipeline (name-status + numstat + enrichment
+// + patches). The key is the EVENT-driven dirty flag — NOT the git signature,
+// which is blind to content-only edits (a surgical revert preserves status and
+// numstat; serving the pre-edit payload left the panel's revert base stale and
+// every next revert conflicted, the e2e's live receipt). The dirty flag is set
+// by the RAW fs event, so an edit invalidates the cache even between the
+// debounced settles; errors are never cached, so a transient git failure
+// retries on the next read.
 let diffCache = { key: null, payload: null };
 // Exported for the unit tests (the panel-facing seam; buildDiff feeds it).
 export async function cachedWorkspaceDiff() {
-  const sig = await signature();
-  const key = `${activeWorkspace}\u0000${sig}`;
-  if (diffCache.key === key) return diffCache.payload;
+  ensureWatchers(); // the dirty flag is only as honest as the armed watchers
+  if (!treeDirty && diffCache.key === activeWorkspace) return diffCache.payload;
   const payload = await buildDiff();
-  if (!payload.error) diffCache = { key, payload };
+  if (!payload.error) {
+    diffCache = { key: activeWorkspace, payload };
+    treeDirty = false;
+  }
   return payload;
 }
 
@@ -2127,6 +2132,10 @@ let worktreeWatcher = null;
 let gitWatcher = null;
 let debounce = null;
 let lastSig = null;
+// Set by the RAW fs event (not the debounced settle): any disk write —
+// including a CONTENT-ONLY edit that leaves status and numstat untouched —
+// invalidates the workspace-diff cache at once (see cachedWorkspaceDiff).
+let treeDirty = true;
 
 function sendNotification(method, params) {
   process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
@@ -2138,6 +2147,11 @@ function sendNotification(method, params) {
 // --branch carries per-file status, untracked, HEAD, upstream and ahead/behind
 // in ONE call; numstat stays because a content edit in an already-modified
 // file changes only the line counts (same XY, same hashes → same v2 record).
+// KNOWN BLIND SPOT (pre-existing, also in the old v1+numstat signature): a
+// surgical edit that preserves line counts changes NO signature input — no
+// notification fires. That is benign for notifications (the panel has its
+// refresh), but it is why the payload cache is keyed on the EVENT-driven
+// dirty flag instead of on this signature.
 async function signature() {
   const [v2, n] = await Promise.all([
     runGit(["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"]),
@@ -2148,6 +2162,7 @@ async function signature() {
 
 function onFsEvent(_evt, file) {
   if (file && file.split("/")[0] === ".git" && !gitWatcher) return; // covered below
+  treeDirty = true; // raw event = the tree MAY differ from the last build
   clearTimeout(debounce);
   debounce = setTimeout(async () => {
     try {

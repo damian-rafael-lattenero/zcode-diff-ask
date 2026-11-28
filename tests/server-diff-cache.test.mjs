@@ -34,6 +34,25 @@ function commitFile(cwd, rel, content, msg) {
   git(cwd, "commit", "-qm", msg);
 }
 
+function untilPayload(pred, label, deadlineMs = 6000) {
+  // Event-bound wait (the e2e's waitDisk pattern): poll the payload until the
+  // pred holds — the fs event → dirty flag → rebuild chain completes at its
+  // own pace; the deadline is a hard stop so a broken chain fails loudly.
+  const started = Date.now();
+  return new Promise((resolve) => {
+    const tick = async () => {
+      let v = null;
+      try {
+        v = await cachedWorkspaceDiff();
+      } catch {}
+      if (v && pred(v)) return resolve(true);
+      if (Date.now() - started > deadlineMs) return resolve(false);
+      setTimeout(tick, 100);
+    };
+    tick();
+  });
+}
+
 after(async () => {
   await setActiveWorkspace(os.tmpdir());
   closeAllGitBatch();
@@ -49,10 +68,29 @@ test("cachedWorkspaceDiff: unchanged tree → same payload object; a write rebui
   assert.equal(second, first); // identity: served from the cache, not rebuilt
 
   fs.writeFileSync(path.join(dir, "b.py"), "untracked\n");
-  const third = await cachedWorkspaceDiff();
-  assert.notEqual(third, first); // signature changed → rebuilt
-  assert.ok(third.files.some((f) => f.path === "b.py"));
-  assert.equal(third.dirty, true);
+  // The write's raw fs event invalidates the cache — wait for the REBUILD to
+  // reflect it (the event lands in a later tick; never assume it already did).
+  const rebuilt = await untilPayload((p) => p.files.some((f) => f.path === "b.py"), "write reflected");
+  assert.equal(rebuilt, true);
+});
+
+test("cachedWorkspaceDiff: a CONTENT-ONLY edit (same status, same numstat) rebuilds", async () => {
+  // The receipt of the e2e bug: the git signature (status + numstat) is blind
+  // to a surgical edit that preserves line counts — a sig-keyed cache served
+  // the pre-edit payload, the panel's revert base went stale, every next
+  // revert conflicted. The EVENT-driven dirty flag must not share that blind
+  // spot: the raw fs event invalidates, so the re-read serves fresh content.
+  const dir = makeRepo();
+  commitFile(dir, "a.py", "alpha beta gamma line\n", "base");
+  fs.writeFileSync(path.join(dir, "a.py"), "alpha DELTA gamma line\n"); // still 1 line, still M
+  await setActiveWorkspace(dir);
+
+  const before = await cachedWorkspaceDiff();
+  assert.equal(before.files[0].after, "alpha DELTA gamma line\n");
+
+  fs.writeFileSync(path.join(dir, "a.py"), "alpha BETA gamma line\n"); // same length, same counts
+  const after = await untilPayload((p) => p.files[0].after === "alpha BETA gamma line\n", "content edit reflected");
+  assert.equal(after, true);
 });
 
 test("cachedWorkspaceDiff: the cache keys by workspace — switching rebuilds", async () => {
