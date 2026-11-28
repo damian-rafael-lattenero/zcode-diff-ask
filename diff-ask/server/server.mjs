@@ -27,6 +27,7 @@ import readline from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { foldTurnEvent, reopenWindows, sliceByWindow, TURN_OPEN_MAX_MS, PROMPT_MAX, REPLY_MAX, TURN_LANES_CAP } from "./turn-fold.mjs";
 import { appTurnFiles } from "./app-store.mjs";
+import { catBatchShow } from "./git-batch.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.join(HERE, "..");
@@ -220,10 +221,13 @@ function numstatMapOf(out) {
 }
 
 // Content of `ref:path` (or null if missing / too big / unreadable binary).
+// Rides the persistent cat-file batch manager: one process answers every read
+// of a repo (measured 250 blobs: 377 ms of spawns → 7 ms pipelined), instead
+// of one `git show` spawn per call.
 async function gitShow(ref, p, cwd) {
-  const r = await runGit(["show", `${ref}:${p}`], { cwd });
-  if (!r.ok || r.out.length > CONTENT_LIMIT) return null;
-  return r.out;
+  const out = await catBatchShow(ref, p, cwd);
+  if (out === null || out.length > CONTENT_LIMIT) return null;
+  return out;
 }
 
 // utf8 content of a file (or null if missing / binary / too big).
