@@ -53,12 +53,18 @@ export function createAppStore(dir) {
   const artifacts = path.join(dir, "artifacts");
   const db = new DatabaseSync(dbPath);
   db.exec(`
-    create table session (id text primary key);
+    create table session (id text primary key, title text);
     create table session_entry (
       id text primary key, session_id text not null, type text not null,
       time_created integer not null, data text not null
     );
     create index session_entry_session_type_idx on session_entry(session_id, type);
+    create table turn_usage (
+      session_id text not null, turn_id text, trace_id text,
+      user_message_id text, status text not null, started_at integer not null,
+      first_model_start_at integer, first_token_at integer, completed_at integer,
+      duration_ms integer, time_to_first_token_ms integer
+    );
   `);
   let calls = 0;
   return {
@@ -68,6 +74,14 @@ export function createAppStore(dir) {
     artifacts,
     know(sid) {
       db.prepare("insert or ignore into session (id) values (?)").run(sid);
+    },
+    // One app turn window (turn_usage) with its session title — the exact
+    // columns the turns tool reads.
+    turn(sid, fromMs, toMs, { status = "completed", title = null } = {}) {
+      db.prepare("update session set title = ? where id = ?").run(title, sid);
+      db.prepare(
+        "insert into turn_usage (session_id, status, started_at, completed_at, duration_ms) values (?, ?, ?, ?, ?)",
+      ).run(sid, status, fromMs, toMs, toMs - fromMs);
     },
     // One workspace checkpoint exactly as the app persists it: a
     // tool-result artifact plus its session_entry row.

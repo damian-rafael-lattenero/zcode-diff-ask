@@ -23,7 +23,8 @@ import { aggregateTurnFiles, parseCheckpointArtifact, parseCheckpointEvent } fro
 const CHECKPOINT_TYPE = "runtime/workspace_checkpoint";
 const MEMO_MAX = 64; // turns whose artifacts stay parsed
 
-const dbPath = () =>
+// The store's location (shared with tools/turns.mjs — the same env law).
+export const dbPath = () =>
   process.env.ZCODE_DIFF_ASK_APP_DB || path.join(os.homedir(), ".zcode", "cli", "db", "db.sqlite");
 const artifactsRoot = () =>
   process.env.ZCODE_DIFF_ASK_APP_ARTIFACTS || path.join(os.homedir(), ".zcode", "cli", "artifacts");
