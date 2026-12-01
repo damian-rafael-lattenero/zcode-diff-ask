@@ -48,11 +48,110 @@ const CORE = createHighlighterCore({
   engine: createJavaScriptRegexEngine(),
 }).then((raw) => {
   coreReady = true;
+  // ---- Lazy catalogue (0.16.0) — "color every file type" without bundling it.
+  // The 12 grammars above are the CORE the panel always carries; any other
+  // language (tsx, jsx, toml, groovy, c, rust… the whole shiki catalogue, 242
+  // ids and their aliases) is fetched ON DEMAND as JSON registrations through
+  // the host bridge the panel installs as __DA_GRAMMAR_READER__ (the MCP
+  // server answers grammar://<id>). A load repaints through the same
+  // da-hl-ready event the engine boot uses — one notification path.
+  //
+  // embeddedLangs: a grammar declares the languages it embeds (vue → html/css/
+  // js/ts/json). Those ride in the artifact only when they are not servable on
+  // their own; the rest are fetched here, depth-first, BEFORE the parent loads
+  // (the engine refuses a parent whose embedded language is missing). A
+  // language that embeds the world (typst declares 100+ fence grammars) drops
+  // its embedded tail instead: its own syntax colors, the islands stay plain.
+  const DEP_MAX = 16;
+  const loading = new Set();
+  const missing = new Set();
+  // id → resolvers waiting for that load to settle (ready(), below): a wait is
+  // bound to the event, never to a guessed duration.
+  const waiters = new Map();
+
+  const settle = (id, ok) => {
+    for (const resolve of waiters.get(id) ?? []) resolve(ok);
+    waiters.delete(id);
+  };
+
+  const announce = () => {
+    try {
+      globalThis.dispatchEvent(new CustomEvent("da-hl-ready"));
+    } catch { /* no window (node tests): the global is enough */ }
+  };
+
+  async function loadFromHost(rawCore, id, seen) {
+    const read = globalThis.__DA_GRAMMAR_READER__;
+    if (!read) throw new Error("no grammar reader");
+    const text = await read(id);
+    const regs = [].concat(JSON.parse(String(text)));
+    const batch = new Set(regs.map((r) => r?.name));
+    const deps = new Set();
+    for (const r of regs) {
+      for (const d of r?.embeddedLangs ?? r?.embeddedLanguages ?? []) {
+        if (d && !batch.has(d) && !seen.has(d) && !rawCore.getLoadedLanguages().includes(d)) deps.add(d);
+      }
+    }
+    if (deps.size > DEP_MAX) {
+      for (const r of regs) {
+        if (r) {
+          delete r.embeddedLangs;
+          delete r.embeddedLanguages;
+        }
+      }
+    } else {
+      for (const d of deps) {
+        seen.add(d);
+        await loadFromHost(rawCore, d, seen);
+      }
+    }
+    await rawCore.loadLanguage(regs);
+  }
+
+  /** Fire-and-forget: kick the load once; success repaints, failure is
+   *  memoized so a plain file never re-asks the server every render pass. */
+  function requestLang(id) {
+    if (!id || loading.has(id) || missing.has(id) || !globalThis.__DA_GRAMMAR_READER__) return;
+    loading.add(id);
+    loadFromHost(raw, id, new Set([id]))
+      .then(
+        () => {
+          announce();
+          settle(id, true);
+        },
+        () => {
+          missing.add(id);
+          settle(id, false);
+        },
+      )
+      .finally(() => loading.delete(id));
+  }
+
   // API pública para el panel: el renderer de pierre no cablea tokens en
   // nuestro contexto embebido — el panel pinta las filas él mismo con esto.
   globalThis.__DA_HL_READY = {
     langs: () => raw.getLoadedLanguages(),
     has: (l) => raw.getLoadedLanguages().includes(l),
+    // true = tokens ready NOW; false = the catalogue is being asked for it
+    // (the load announces itself and the rows repaint then).
+    want: (l) => {
+      if (raw.getLoadedLanguages().includes(l)) return true;
+      requestLang(l);
+      return false;
+    },
+    // When will this language be paintable? Resolves on the load itself
+    // (true = loaded, false = the catalogue does not have it) — the waits a
+    // test or a prefetch needs, bound to the event instead of a timer.
+    ready: (l) => {
+      if (raw.getLoadedLanguages().includes(l)) return Promise.resolve(true);
+      if (missing.has(l)) return Promise.resolve(false);
+      if (!globalThis.__DA_GRAMMAR_READER__) return Promise.resolve(false);
+      const p = new Promise((resolve) => {
+        waiters.set(l, [...(waiters.get(l) ?? []), resolve]);
+      });
+      requestLang(l);
+      return p;
+    },
     // themeName: "pierre-dark" | "pierre-light" — los tokens traen .color
     lines: (code, lang, themeName) => {
       try {
@@ -67,11 +166,12 @@ const CORE = createHighlighterCore({
   };
   // Reactive announcement (0.11.1): files already on screen when the engine
   // was still initializing get their colors then — no timer, no poll.
-  try {
-    globalThis.dispatchEvent(new CustomEvent("da-hl-ready"));
-  } catch { /* no window (node tests): the global is enough */ }
+  announce();
   return raw;
 });
+// The core as a promise (0.16.0): a caller that must WAIT (a test, a prefetch)
+// awaits the event itself rather than guessing a duration.
+globalThis.__DA_HL_CORE__ = CORE;
 
 const PLAIN = (code) => ({
   tokens: String(code).split("\n").map((l) => (l === "" ? [] : [{ content: l, offset: 0 }])),

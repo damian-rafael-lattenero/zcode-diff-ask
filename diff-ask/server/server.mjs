@@ -26,6 +26,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import zlib from "node:zlib";
 import { foldTurnEvent, reopenWindows, sliceByWindow, TURN_OPEN_MAX_MS, PROMPT_MAX, REPLY_MAX, TURN_LANES_CAP } from "./turn-fold.mjs";
 import { appTurnFiles } from "./app-store.mjs";
 import { catBatchShow } from "./git-batch.mjs";
@@ -2431,6 +2432,48 @@ const RESOURCES = [
   { uri: "log://commits", name: "commits", mimeType: "application/json" },
 ];
 
+// ---- grammar catalogue (0.16.0): "color every file type" without bloating
+// the panel. dist/grammars (scripts/gen-grammars.mjs) holds one deflated
+// artifact per shiki language plus an index {langs, aliases}; the panel asks
+// for grammar://<id> when a file of that type appears and the engine paints it.
+// The catalogue is DATA, not code: the server has no shiki dependency at
+// runtime and the panel never carries more than the types on screen.
+const GRAMMAR_URI = "grammar://";
+const GRAMMARS_DIR = path.join(PLUGIN_ROOT, "dist", "grammars");
+// Decompressed artifacts held for the session: 24 keeps the working set (the
+// types a diff of one repo actually shows) without pinning the whole corpus.
+const GRAMMAR_CACHE_MAX = 24;
+const grammarTexts = new Map();
+let grammarIndex = null;
+
+/** Index of the built catalogue; empty (panel renders plain) when it was never
+ *  generated — a plugin checkout without `npm run grammars` must not crash. */
+function grammarIndexOf() {
+  if (grammarIndex) return grammarIndex;
+  try {
+    grammarIndex = JSON.parse(fs.readFileSync(path.join(GRAMMARS_DIR, "index.json"), "utf8"));
+  } catch {
+    grammarIndex = { shiki: null, langs: {}, aliases: {} };
+  }
+  return grammarIndex;
+}
+
+/** TextMate registrations of one language as JSON. `id` is a shiki id or an
+ *  alias (kts → kotlin, yml → yaml, cmd → bat); null when the catalogue does
+ *  not know it (unknown files stay plain, never a failed read loop). */
+export function readGrammar(id) {
+  const index = grammarIndexOf();
+  const key = String(id ?? "").toLowerCase();
+  const canon = index.langs[key] ? key : index.aliases[key];
+  if (!canon || !index.langs[canon]) return null;
+  const hit = grammarTexts.get(canon);
+  if (hit) return hit;
+  const text = zlib.gunzipSync(fs.readFileSync(path.join(GRAMMARS_DIR, `${canon}.json.gz`))).toString("utf8");
+  grammarTexts.set(canon, text);
+  if (grammarTexts.size > GRAMMAR_CACHE_MAX) grammarTexts.delete(grammarTexts.keys().next().value);
+  return text;
+}
+
 function uriDiffData(uri) {
   const u = new URL(uri);
   if (u.protocol === "diff:") {
@@ -2635,10 +2678,28 @@ async function handleRequest(msg) {
     }
     case "resources/list":
       return { resources: RESOURCES };
+    case "resources/templates/list":
+      return {
+        resourceTemplates: [
+          {
+            uriTemplate: `${GRAMMAR_URI}{lang}`,
+            name: "grammar",
+            mimeType: "application/json",
+            description:
+              "TextMate registrations of one shiki language (id or alias: kts, yml, cmd…) — the panel's syntax engine fetches these on demand.",
+          },
+        ],
+      };
     case "resources/read": {
       if (params.uri === PANEL_URI) {
         const html = fs.readFileSync(path.join(PLUGIN_ROOT, "dist", "panel.html"), "utf8");
         return { contents: [{ uri: PANEL_URI, mimeType: "text/html;profile=mcp-app", text: html }] };
+      }
+      if (params.uri.startsWith(GRAMMAR_URI)) {
+        const id = params.uri.slice(GRAMMAR_URI.length).toLowerCase();
+        const text = readGrammar(id);
+        if (text == null) throw new Error(`Unknown grammar: ${id}`);
+        return { contents: [{ uri: params.uri, mimeType: "application/json", text }] };
       }
       const build = uriDiffData(params.uri);
       if (!build) throw new Error(`Unknown resource: ${params.uri}`);

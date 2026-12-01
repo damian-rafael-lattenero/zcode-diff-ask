@@ -86,6 +86,17 @@ const parsed = JSON.parse(read.contents[0].text);
 if (parsed.workspace !== WS) fail("diff://workspace returned a different workspace");
 console.log(`✓ resources/read diff://workspace (dirty=${parsed.dirty})`);
 
+// Grammar catalogue (0.16.0): the panel colors ANY language by reading
+// grammar://<id>. Prove the door over the real protocol, aliases included.
+const templates = await rpc("resources/templates/list", {});
+if (!templates.resourceTemplates?.some((t) => t.uriTemplate === "grammar://{lang}"))
+  fail("grammar resource template missing");
+const grammar = await rpc("resources/read", { uri: "grammar://kts" });
+const regs = JSON.parse(grammar.contents[0].text);
+if (!Array.isArray(regs) || !regs.some((r) => r?.name === "kotlin"))
+  fail("grammar://kts did not answer the Kotlin registrations");
+console.log(`✓ resources/read grammar://kts (${regs.length} registration(s), alias→kotlin)`);
+
 await rpc("resources/subscribe", { uri: "diff://workspace" });
 console.log("✓ resources/subscribe accepted");
 

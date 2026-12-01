@@ -67,7 +67,8 @@ In-depth docs:
 | Revert per line (right rail), per selection, per file | `revertLines` (lib) |
 | **Surgical brush**: paint chars/words, coexistence by chars, Enter, cumulative brush without popups | `revertFrags` + `surgeryLine`/`restoreOldWords` (lib) |
 | ✏️ live editing (autosave 900ms, ⌘Z, ↩ discard, agent wins) | pierre's Editor + `write_file` |
-| Syntax highlighting (12 languages, shiki JS, no wasm — nushell since 0.9.19) | `hlColorize` (panel) |
+| **Syntax highlighting, the whole catalogue** (0.16.0): 12 grammars ride in the panel (first screen paints without a round trip) and any OTHER language of shiki's 242 — plus its aliases (`.tsx`, `.jsx`, `.kts`, `.gradle`, `.yml`, `.cmd`, `.tf`…) — is fetched on demand as a deflated JSON artifact and painted when it lands: Electron/Node files, Haskell and Cabal, shells and dotfiles, config and markup included | `hlColorize` + `vendor/shiki-subset` + `grammar://<id>` (server) + `npm run grammars` |
+| **One language answer for badge and colors** (0.16.0): `lang-map.js` closes what the lib calls `text` (`build.gradle` → Groovy, `build.gradle.kts` → Kotlin, `*.cabal` → Haskell, `.zshrc` → Shell, `Dockerfile.dev` → Docker, `.env.local` → dotenv, `*.svg` → XML…) so a header never says one type while the rows paint as another | `lang-map.js` + `langIdOf` |
 | Composer draft survives the reactive refresh (text, focus, caret) | `keptComposers` (panel) |
 | ⌘F, ＋/−/≡ filters, sticky toolbar, diff folder | panel |
 

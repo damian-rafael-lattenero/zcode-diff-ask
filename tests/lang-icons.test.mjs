@@ -4,7 +4,7 @@
 // FILE — and the recount aggregates the same function.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { extOf, nameLangOf, styleForLang, langCounts } from "../diff-ask/ui/src/lang-icons.js";
+import { extOf, styleForLang, langCounts } from "../diff-ask/ui/src/lang-icons.js";
 
 test("extOf: last extension, dotfiles, no extension", () => {
   assert.equal(extOf("src/a.ts"), "ts");
@@ -15,15 +15,6 @@ test("extOf: last extension, dotfiles, no extension", () => {
   assert.equal(extOf(".gitignore"), "gitignore");
   assert.equal(extOf(""), "");
   assert.equal(extOf(undefined), "");
-});
-
-test("nameLangOf: file names that carry their language", () => {
-  assert.equal(nameLangOf("Dockerfile"), "dockerfile");
-  assert.equal(nameLangOf("CMakeLists.txt"), "cmake");
-  assert.equal(nameLangOf("package.json"), "json");
-  assert.equal(nameLangOf(".env"), "dotenv");
-  assert.equal(nameLangOf(".gitignore"), "text");
-  assert.equal(nameLangOf("index.ts"), "");
 });
 
 test("styleForLang: brand monogram + color for the languages the owner named", () => {

@@ -319,16 +319,42 @@ counter).
 
 ## 7. Syntax highlighting
 
-12 bundled languages (json, yaml, python, ts/js, markdown, html, css,
-bash, kotlin, haskell, nushell) with shiki's JS engine (no wasm) — the subset
-fits the 4 MiB limit. pierre's embedded renderer does not wire tokens in our
-context, so the PANEL paints: `hlColorize` replaces the content of the WHOLE
-row (`r.innerHTML`) with colored spans — a full replacement, not the first
-span: pierre's tokens live in SEVERAL sibling spans and writing only the first
-left the rest = **duplicated text** (a real 0.9.7 bug, invisible to the rig
-until the rig learned to assert EXACT text). Idempotent per theme
-(`dataset.hl`), re-painted on hunk expansion; in edit mode it does not run
-(§6). Outside the subset → plain.
+**A core of 12 grammars + the whole catalogue on demand (0.16.0).** The panel
+ships 12 grammars in its HTML (json, yaml, python, ts, js, markdown, html,
+css, bash, kotlin, haskell, nushell) — enough to paint the first screen without
+a round trip and still fit the host's 4 MiB per-resource ceiling. Every OTHER
+language of shiki's catalogue (242 ids, plus its aliases: `kts`, `yml`, `cmd`,
+`tf`…) travels as DATA: `scripts/gen-grammars.mjs` writes one deflated JSON
+artifact per language into `dist/grammars/` (+ `index.json` with the alias
+table), and the server answers `grammar://<lang>` from it (`readGrammar`, LRU
+of 24 decompressed artifacts). The panel asks when a file of that type appears
+(`__DA_GRAMMAR_READER__` → `readServerResource`), the engine loads the
+registrations and announces `da-hl-ready` — the SAME event the engine boot
+uses, so a row paints exactly once more, never on a timer. An id the catalogue
+does not have is memoized as unpaintable and the file stays plain.
+
+Each artifact carries the language's own registration plus the helpers that are
+not servable on their own (`html-derivative`, `vue-directives`…). Embedded
+languages (`embeddedLangs`) the artifact does not ship are fetched depth-first
+before the parent loads — the engine refuses a parent whose embedded language
+is missing — except a grammar that embeds the world (`typst` declares 100+
+fence grammars): it drops the tail and colors its own shell (DEP_MAX = 16).
+
+WHICH grammar a file asks for is one pure answer (`lang-map.js`,
+`langIdOf`): the table first (the build/config files the lib calls `text`:
+`build.gradle` is Groovy, `build.gradle.kts` is Kotlin, `*.cabal` is Haskell,
+`.zshrc`/`.profile` are shell, `Dockerfile.dev` is Docker, `.env.local` is
+dotenv, `*.svg` is XML…), then the lib's own catalogue (357 extensions). The
+badge and the colors read the SAME function, so a header never says one type
+and paints as another.
+
+pierre's embedded renderer does not wire tokens in our context, so the PANEL
+paints: `hlColorize` replaces the content of the WHOLE row (`r.innerHTML`) with
+colored spans — a full replacement, not the first span: pierre's tokens live in
+SEVERAL sibling spans and writing only the first left the rest = **duplicated
+text** (a real 0.9.7 bug, invisible to the rig until the rig learned to assert
+EXACT text). Idempotent per theme (`dataset.hl`), re-painted on hunk expansion;
+in edit mode it does not run (§6).
 
 ## 8. Box colors — derived, never fixed
 
@@ -411,7 +437,13 @@ anchored questions, collapsed over their line.
 - macOS `fs.watch`: the server's watcher may lose an event (mitigated:
   signature + post-write auto-refresh; the watcher test is the only known
   unit flaky one).
-- Highlighting outside the 12-language subset → plain.
+- Highlighting needs a grammar: a file whose language the catalogue lacks
+  (Cabal, `.gitignore`, generic lock files, ProGuard's `.pro`) renders plain —
+  its badge still names the type.
+- A language embedded in another one but outside the panel's core set is
+  fetched on demand (one round trip per type per session); a grammar that
+  embeds more than 16 others drops that tail (typst) instead of pulling
+  megabytes for one file.
 - Reverting a red WITHOUT a pair is atomic by design (there is no place to
   splice a lone word into a line that does not exist).
 - `apply-fixture-mods.mjs` resets `tests/diffs/` from HEAD: any manual changes

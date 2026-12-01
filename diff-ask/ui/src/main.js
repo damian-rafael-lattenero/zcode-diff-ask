@@ -28,10 +28,25 @@ import {
   changedWordRanges, mergedOffToNew, newRangeToMergedSegs, wordRanges,
   anchorStillValid, groupVisibility,
 } from "./lib.js";
-import { styleForLang, extOf, nameLangOf, langCounts } from "./lang-icons.js";
+import { styleForLang, extOf, langCounts } from "./lang-icons.js";
+import { langIdOf as langIdOf_, isColorable } from "./lang-map.js";
 
 const DIFF_URI = "diff://workspace";
 const app = new App({ name: "diff-ask", version: "0.1.0" }, {});
+
+// The grammar catalogue, as the engine sees it (0.16.0): shiki-subset asks for
+// one language id and gets its TextMate registrations as JSON. Bounded like
+// every bridge call — a stalled read must never wedge a render — and quiet,
+// because a background color arriving late is not "work in progress".
+globalThis.__DA_GRAMMAR_READER__ = async (lang) => {
+  const res = await withTimeout(
+    app.readServerResource({ uri: `grammar://${lang}` }),
+    `grammar://${lang}`,
+    8_000,
+    { quiet: true },
+  );
+  return res?.contents?.[0]?.text ?? "";
+};
 
 // Panel modes (0.10.0: TWO tabs — Damian's spec 22/11):
 //   turns     → TURNS: the LAST executed turn with ALL its files (grouped by
@@ -692,17 +707,12 @@ async function revertSelection(entry) {
 
 
 // ------------------------------------------------- syntax highlighting
-// Languages of the bundled subset (vendor/shiki-subset) + aliases.
-const HL_LANGS = new Set([
-  "json", "yaml", "python", "typescript", "javascript", "markdown",
-  "html", "css", "bash", "shellscript", "kotlin", "haskell",
-  "yml", "py", "ts", "js", "md", "sh", "shell", "zsh", "kt", "hs",
-  // nushell (0.9.19): the grammar registers BOTH ids and pierre maps
-  // .nu → "nushell" — the panel asks through either of the two
-  "nu", "nushell",
-]);
-// The engine (vendor/shiki-subset) tokenizes; pierre's RENDERER does not wire
-// those tokens into our embedded context — so we paint the rows
+// The ENGINE ships a CORE subset of grammars (vendor/shiki-subset) and fetches
+// the rest on demand (0.16.0): an id outside the core asks the catalogue over
+// the host bridge, and the load announces itself through `da-hl-ready` — the
+// same path the engine boot uses. So there is no language list here anymore:
+// langOfPath/`isColorable` (lang-map.js) answers WHAT to ask for, the engine
+// answers WHEN it can paint. The tokenizer paints the rows
 // ourselves: every plain row has ONE content <span>; we replace it
 // with spans colored per token. Idempotent per theme (data-hl); it re-
 // paints in the anchors rAF (hunk expansion included) and when the
@@ -733,7 +743,10 @@ function hlColorize(entry, lang) {
   // Damian 28/10). It was also the root of the old "duplicate edit".
   if (entry.edit) return;
   const api = globalThis.__DA_HL_READY;
-  if (!api?.has(lang) || !hlAllowed(entry)) return;
+  // want() = "tokens for this language are ready NOW"; the first call for a
+  // language outside the core asks the catalogue and returns false — the load
+  // then fires da-hl-ready and this file is repainted by the anchors path.
+  if (!hlAllowed(entry) || !api?.want?.(lang)) return;
   const themeName = HL_THEME();
   const content = shadowHostOf(entry)?.shadowRoot?.querySelector("[data-content]");
   if (!content) return;
@@ -799,8 +812,8 @@ function scheduleHighlight(entry, lang) {
 window.addEventListener("da-hl-ready", () => {
   for (const entry of rendered.values()) {
     if (!entry.fd || !entry.fileData || entry.edit) continue;
-    const l = getFiletypeFromFileName(entry.fileData.oldPath ?? entry.fileData.path);
-    if (l && HL_LANGS.has(l)) scheduleHighlight(entry, l);
+    const l = langIdOf(entry.fileData);
+    if (l && isColorable(l)) scheduleHighlight(entry, l);
   }
 });
 
@@ -2934,8 +2947,8 @@ function scheduleAnchors() {
     for (const entry of rendered.values()) {
       if (!entry.fd || !entry.fileData || entry.edit) continue; // lazy: skip not-hydrated
       const _e0 = performance.now();
-      const l = getFiletypeFromFileName(entry.fileData.oldPath ?? entry.fileData.path);
-      if (l && HL_LANGS.has(l)) hlColorize(entry, l);
+      const l = langIdOf(entry.fileData);
+      if (l && isColorable(l)) hlColorize(entry, l);
       const _e1 = performance.now();
       if (fragSel.has(entry.path)) renderFragUI(entry); // overlays tras repaint
       try { markChangedWords(entry); } catch { /* word-level marking failure does not affect the main render */ }
@@ -3397,13 +3410,13 @@ function renderFile(f) {
   }
 }
 
-// Language id used for the badge: our own special names (.env, .gitignore,
-// package.json…) first, then the lib's extension catalogue (hundreds of
-// extensions); "" when neither knows the file (generic FILE badge).
+// ONE answer for badge AND colors (0.16.0): lang-map's table first (the build
+// and config files the lib calls "text": Gradle, Cabal, dotfiles…), then the
+// lib's extension catalogue (357 extensions); "" when neither knows the file
+// (generic FILE badge, plain rows).
 function langIdOf(f) {
   const p = f.oldPath ?? f.path;
-  const base = String(p ?? "").split("/").pop() ?? "";
-  return nameLangOf(base) || getFiletypeFromFileName(p) || "";
+  return langIdOf_(p, getFiletypeFromFileName(p));
 }
 
 function renderFileInner(f) {  const section = document.createElement("section");
@@ -3595,11 +3608,12 @@ function hydrateFileDiff(entry) {
   entry.body.appendChild(container);
   applyLineFilter(entry); // the fresh file is born with the current filters
 
-  // Highlight language (module-level HL_LANGS): the lib does not infer it
-  // from contents at render time — without this it paints plain.
+  // Highlight language: the lib does not infer it from contents at render
+  // time — without this it paints plain. ONE source (lang-map + lib), same
+  // answer as the badge; the engine may still be fetching it (want()).
   const hlLang = (() => {
-    const l = getFiletypeFromFileName(f.oldPath ?? f.path);
-    return l && HL_LANGS.has(l) ? l : undefined;
+    const l = langIdOf(f);
+    return l && isColorable(l) ? l : undefined;
   })();
 
   if (typeof f.before === "string" || typeof f.after === "string") {
