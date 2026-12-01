@@ -4,9 +4,9 @@
 // and, for languages we have no mark for, a brand-colored monogram; anything
 // unknown keeps its own extension — no file is ever anonymous.
 //
-// The language ID comes from the lib's own extension catalogue
-// (getFiletypeFromFileName, hundreds of extensions) in the shell; this module
-// is pure: `styleForLang(langId, ext)` answers { mono, color, label, svg }.
+// The language ID comes from lang-map.js (`langIdOf`: our table, then the
+// lib's catalogue) in the shell; this module is pure: `styleForLang(langId,
+// ext)` answers { mono, color, label, svg }.
 // Icons: a vendored subset (src/icons, devicon + simple-icons — see NOTICE)
 // is generated into lang-svgs.generated.js by `npm run icons`; the panel
 // inlines it, so the bundle stays a single self-contained HTML.
