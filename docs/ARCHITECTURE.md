@@ -344,9 +344,17 @@ WHICH grammar a file asks for is one pure answer (`lang-map.js`,
 `langIdOf`): the table first (the build/config files the lib calls `text`:
 `build.gradle` is Groovy, `build.gradle.kts` is Kotlin, `*.cabal` is Haskell,
 `.zshrc`/`.profile` are shell, `Dockerfile.dev` is Docker, `.env.local` is
-dotenv, `*.svg` is XML…), then the lib's own catalogue (357 extensions). The
-badge and the colors read the SAME function, so a header never says one type
-and paints as another.
+dotenv, `*.sq`/`*.sqm` are SQLDelight, `*.svg` is XML…), then the lib's own
+catalogue (357 extensions). The badge and the colors read the SAME function, so
+a header never says one type and paints as another.
+
+Grammars the ENGINE lacks are written here: `diff-ask/grammars/*.tm.json` is a
+TextMate registration (name + scopeName required, `aliases` become catalogue
+aliases, `embeddedLangs` are fetched first) and the generator merges it into
+the catalogue as one more artifact — SQLDelight (`.sq`/`.sqm`) is the first:
+a thin layer that claims the `label:` statement name and `:arg` parameters and
+embeds `source.sql` for everything else, so the whole SQL surface colors with
+no second SQL grammar.
 
 pierre's embedded renderer does not wire tokens in our context, so the PANEL
 paints: `hlColorize` replaces the content of the WHOLE row (`r.innerHTML`) with

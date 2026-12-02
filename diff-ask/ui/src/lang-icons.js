@@ -176,6 +176,7 @@ const LANGS = {
   // 0.16.0 — the ids the full catalogue introduces (lang-map.js + the lib's
   // aliases): one badge per family, monogram + brand color.
   kts: { mono: "KT", color: "#7f52ff" },
+  sqldelight: { mono: "SQD", color: "#b37000" },
   docker: { mono: "DK", color: "#2496ed" },
   make: { mono: "MK", color: "#6d8086" },
   just: { mono: "JST", color: "#f45d48" },
@@ -255,6 +256,7 @@ const LABELS = {
   text: "Text", plaintext: "Text", plain: "Text", ansi: "Text",
   // 0.16.0 — the full catalogue's ids.
   kts: "Kotlin", docker: "Dockerfile", make: "Makefile", just: "Just", viml: "Vimscript",
+  sqldelight: "SQLDelight",
   jsonl: "JSON Lines", proto: "Protocol Buffers", org: "Org", latex: "LaTeX", bibtex: "BibTeX",
   asciidoc: "AsciiDoc", rst: "reStructuredText", typst: "Typst", mermaid: "Mermaid",
   jinja: "Jinja", blade: "Blade", handlebars: "Handlebars", twig: "Twig", erb: "ERB",

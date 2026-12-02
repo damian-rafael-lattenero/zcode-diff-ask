@@ -40,6 +40,13 @@ test("langOfPath: the Kotlin/Gradle project the owner asked for", () => {
   assert.equal(idOf("src/main/kotlin/Main.kt"), "kotlin", "the lib names .kt");
 });
 
+test("langOfPath: SQLDelight — the .sq / .sqm files the lib calls text", () => {
+  assert.equal(langOfPath("app/src/main/sqldelight/schema.sq"), "sqldelight");
+  assert.equal(langOfPath("queries.sq"), "sqldelight");
+  assert.equal(langOfPath("migrations/1.sqm"), "sqldelight");
+  assert.equal(langOfPath("init.sql"), "", "the lib names .sql");
+});
+
 test("langOfPath: Haskell and Cabal", () => {
   assert.equal(langOfPath("my-app.cabal"), "haskell");
   assert.equal(langOfPath("cabal.project"), "haskell");

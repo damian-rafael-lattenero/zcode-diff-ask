@@ -1,13 +1,19 @@
-// Regenerate diff-ask/dist/grammars from shiki's language manifest.
+// Regenerate diff-ask/dist/grammars from shiki's language manifest + the
+// grammars this repo writes itself.
 //
 // Denotation: one grammar artifact per language the engine knows — the panel
 // asks for a language by id and the MCP server answers with a deflated JSON
 // array of TextMate registrations. This is what lets the panel color ALL of
-// shiki's catalogue (242 languages) while its single HTML resource stays under
-// the host's 4 MiB ceiling: grammars travel as data, on demand, never bundled.
+// shiki's catalogue (242 languages) plus the LOCAL grammars below, while its
+// single HTML resource stays under the host's 4 MiB ceiling: grammars travel
+// as data, on demand, never bundled.
 //
 // Input:  node_modules/shiki (the same engine the panel runs — a JS-regex
 //         TextMate tokenizer, no wasm).
+//         diff-ask/grammars/*.tm.json — languages the engine LACKS (SQLDelight
+//         today): one LanguageRegistration each, `name`/`scopeName` required,
+//         `aliases` become index aliases. A local grammar with a shiki id
+//         replaces that id (deliberate: the local one is the better one).
 // Output: dist/grammars/<canonical>.json.gz   the registrations (embedded
 //         languages included — shiki's dist bundles them per language)
 //         dist/grammars/index.json            { shiki, langs: {id: bytes},
@@ -23,6 +29,7 @@ import { bundledLanguages, bundledLanguagesInfo, bundledLanguagesAlias } from "s
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.join(HERE, "..");
 const OUT = path.join(REPO, "diff-ask", "dist", "grammars");
+const LOCAL = path.join(REPO, "diff-ask", "grammars");
 
 /** The manifest as data: canonical ids, and alias → canonical (shiki exposes
  *  aliases as import functions, so identity of the function IS the link). */
@@ -38,14 +45,32 @@ function manifest() {
 }
 
 /** Registrations of one language, normalized to an array (shiki's dist files
- *  export arrays; a hand-written grammar may export a single object). */
+ *  export arrays; a hand-written grammar is a single object). */
 function registrationsOf(mod) {
   const regs = mod?.default ?? mod;
   return Array.isArray(regs) ? regs : [regs];
 }
 
-const { ids, aliases } = manifest();
+/** The grammars this repo writes: one registration per `*.tm.json`. */
+function localGrammars() {
+  if (!fs.existsSync(LOCAL)) return [];
+  return fs
+    .readdirSync(LOCAL)
+    .filter((f) => f.endsWith(".tm.json"))
+    .sort()
+    .map((f) => {
+      const reg = JSON.parse(fs.readFileSync(path.join(LOCAL, f), "utf8"));
+      if (!reg.name || !reg.scopeName) throw new Error(`${f}: a grammar needs name and scopeName`);
+      return reg;
+    });
+}
+
+const { ids: shikiIds, aliases } = manifest();
+const locals = localGrammars();
+const localIds = new Set(locals.map((r) => r.name));
+const ids = [...new Set([...shikiIds, ...localIds])].sort();
 const servable = new Set(ids);
+for (const reg of locals) for (const alias of reg.aliases ?? []) aliases[alias.toLowerCase()] = reg.name;
 
 /**
  * The registrations one artifact must carry. shiki's dist resolves a
@@ -63,11 +88,18 @@ function artifactRegistrations(id, mod) {
   return registrationsOf(mod).filter((r) => r?.name === id || !servable.has(r?.name));
 }
 
+/** The artifact of one id: the local grammar when we wrote it, else shiki's. */
+async function artifactOf(id) {
+  const local = locals.find((r) => r.name === id);
+  if (local) return [local];
+  return artifactRegistrations(id, await bundledLanguages[id]());
+}
+
 fs.mkdirSync(OUT, { recursive: true });
 const langs = {};
 let total = 0;
 for (const id of ids) {
-  const json = JSON.stringify(artifactRegistrations(id, await bundledLanguages[id]()));
+  const json = JSON.stringify(await artifactOf(id));
   const gz = zlib.gzipSync(Buffer.from(json, "utf8"), { level: 9 });
   fs.writeFileSync(path.join(OUT, `${id}.json.gz`), gz);
   langs[id] = gz.length;
@@ -84,6 +116,6 @@ const keep = new Set([...ids.map((id) => `${id}.json.gz`), "index.json"]);
 for (const file of fs.readdirSync(OUT)) if (!keep.has(file)) fs.rmSync(path.join(OUT, file));
 
 console.log(
-  `dist/grammars — ${ids.length} languages, ${Object.keys(aliases).length} aliases, ` +
-    `${(total / 1024).toFixed(0)} KiB on disk (shiki ${version})`,
+  `dist/grammars — ${ids.length} languages (${shikiIds.length} shiki + ${locals.length} local), ` +
+    `${Object.keys(aliases).length} aliases, ${(total / 1024).toFixed(0)} KiB on disk (shiki ${version})`,
 );

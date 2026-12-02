@@ -37,9 +37,21 @@ test("readGrammar: the languages a diff opens every day are all served", () => {
     "ruby", "php", "swift", "dart", "lua", "r", "perl", "elixir", "erlang", "clojure",
     "scala", "zig", "nim", "terraform", "hcl", "nix", "groovy", "make", "cmake", "diff",
     "ini", "dotenv", "csv", "graphql", "proto", "prisma", "vue", "svelte", "astro", "nushell",
+    // the local grammars (diff-ask/grammars/*.tm.json)
+    "sqldelight",
   ]) {
     assert.ok(readGrammar(id), `${id} has an artifact`);
   }
+});
+
+test("readGrammar: a local grammar rides the catalogue with its aliases", () => {
+  const regs = JSON.parse(readGrammar("sqldelight"));
+  assert.equal(regs.length, 1);
+  assert.equal(regs[0].name, "sqldelight");
+  assert.equal(regs[0].scopeName, "source.sqldelight");
+  assert.deepEqual(regs[0].embeddedLangs, ["sql"], "the SQL layer is fetched first");
+  assert.equal(readGrammar("sq"), readGrammar("sqldelight"), "alias sq");
+  assert.equal(readGrammar("sqm"), readGrammar("sqldelight"), "alias sqm");
 });
 
 test("readGrammar: unknown ids answer null — the panel renders plain", () => {

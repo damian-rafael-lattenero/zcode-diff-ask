@@ -1,0 +1,39 @@
+{
+  "name": "sqldelight",
+  "scopeName": "source.sqldelight",
+  "displayName": "SQLDelight",
+  "aliases": ["sq", "sqm"],
+  "embeddedLangs": ["sql"],
+  "patterns": [
+    { "include": "#statement-label" },
+    { "include": "#cast" },
+    { "include": "#named-arg" },
+    { "include": "source.sql" }
+  ],
+  "repository": {
+    "statement-label": {
+      "comment": "A .sq statement is labelled with a Kotlin identifier and a colon at the start of a line: `selectAll:` — SQLDelight turns it into a function.",
+      "match": "^(\\s*)([A-Za-z_][A-Za-z0-9_]*)(\\s*)(:)",
+      "captures": {
+        "2": { "name": "entity.name.function.sqldelight" },
+        "4": { "name": "punctuation.separator.sqldelight" }
+      }
+    },
+    "cast": {
+      "comment": "Postgres-dialect casts `value::type` — claimed before named-arg so the type is not read as a parameter.",
+      "match": "(::)([A-Za-z_][A-Za-z0-9_ ]*)",
+      "captures": {
+        "1": { "name": "punctuation.definition.cast.sqldelight" },
+        "2": { "name": "support.type.sqldelight" }
+      }
+    },
+    "named-arg": {
+      "comment": "`WHERE id = :id` — named bind arguments.",
+      "match": "(:)([A-Za-z_][A-Za-z0-9_]*)",
+      "captures": {
+        "1": { "name": "punctuation.definition.variable.sqldelight" },
+        "2": { "name": "variable.parameter.sqldelight" }
+      }
+    }
+  }
+}

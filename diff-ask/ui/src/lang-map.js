@@ -78,6 +78,9 @@ export const LANG_BY_EXT = {
   // JVM / Android.
   gradle: "groovy",
   sbt: "scala",
+  // SQLDelight (Android/Kotlin): its own thin grammar over SQL.
+  sq: "sqldelight",
+  sqm: "sqldelight",
   // Haskell.
   cabal: "haskell",
   hsc: "haskell",

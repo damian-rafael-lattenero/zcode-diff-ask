@@ -84,3 +84,22 @@ test("vue pulls its embedded languages (html, css) through the catalogue", async
   const lines = api.lines("<template><div>{{ a }}</div></template>", "vue", "pierre-dark");
   assert.ok(lines.flat().some((t) => t.color), "vue tokens carry color");
 });
+
+test("SQLDelight: a local grammar plus its embedded SQL layer paint a .sq file", async () => {
+  globalThis.__DA_GRAMMAR_READER__ = async (id) => readGrammar(id) ?? "";
+  const api = globalThis.__DA_HL_READY;
+  // The artifact declares embeddedLangs: ["sql"] — the loader must fetch the
+  // SQL grammar first (the engine refuses a parent whose embedded one is
+  // missing), which also proves the depth-first dependency path.
+  assert.equal(await api.ready("sqldelight"), true);
+  assert.equal(api.has("sqldelight"), true);
+  const lines = api.lines("insertPlayer:\nINSERT INTO player(id) VALUES (:id);", "sqldelight", "pierre-dark");
+  const label = lines[0].find((t) => t.content === "insertPlayer");
+  assert.ok(label?.color, "the statement label is a colored name");
+  const param = lines[1].find((t) => t.content === "id" && t.color);
+  assert.ok(param, "the named argument is colored");
+  assert.ok(
+    lines[1].some((t) => t.content.includes("INSERT") && t.color),
+    "the SQL layer still colors keywords",
+  );
+});

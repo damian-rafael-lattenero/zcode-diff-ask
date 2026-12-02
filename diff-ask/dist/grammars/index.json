@@ -199,6 +199,7 @@
   "sparql": 731,
   "splunk": 1475,
   "sql": 7412,
+  "sqldelight": 509,
   "ssh-config": 1550,
   "stata": 12082,
   "stylus": 7927,
@@ -348,6 +349,8 @@
   "wl": "wolfram",
   "yml": "yaml",
   "zsh": "shellscript",
-  "文言": "wenyan"
+  "文言": "wenyan",
+  "sq": "sqldelight",
+  "sqm": "sqldelight"
  }
 }
