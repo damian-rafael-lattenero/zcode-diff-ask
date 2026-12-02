@@ -142,18 +142,32 @@ starts from the standard fixture (it resets itself on start).
 ## Installing a new version (the whole chain)
 
 ```bash
-npm run build                     # 1) new bundle
-# 2) marketplace copy (the app reinstalls from here):
+npm run build                 # 1) new bundle
+npm run install:local         # 2-5) marketplace + cache + registry, derived
+#   npm run install:local -- --dry-run          # show the plan, write nothing
+#   npm run install:local -- --version 0.17.0   # override the release version
+# then restart ZCode (the panel + MCP server are spawned from the cache at startup)
+```
+
+`scripts/install-local.mjs` derives everything from the repo and the registry —
+the version from `diff-ask/.zcode-plugin/plugin.json`, the marketplace id from
+the `diff-ask` entry of `installed_plugins.json`, the cache path from both — so
+no `dev-zcode-diff-ask-<id>` ever appears in a file. It refuses to install when
+`dist/panel.html`'s `__DA_BUILD` stamp differs from the version (the classic
+"bumped plugin.json, forgot `npm run build`"), backs the registry up as
+`installed_plugins.json.bak-<stamp>`, and only touches the `version`,
+`installPath` and `updatedAt` of the diff-ask entry.
+
+What it does, step by step (the manual chain, for reference):
+
+```bash
 rsync -a --delete --exclude node_modules diff-ask/ \
   ~/.zcode/cli/plugins/marketplaces/dev-zcode-diff-ask-<id>/diff-ask/
 cp marketplace.json ~/.zcode/cli/plugins/marketplaces/dev-zcode-diff-ask-<id>/
-# 3) per-version cache (what IS SERVED):
 mkdir -p ~/.zcode/cli/plugins/cache/dev-zcode-diff-ask-<id>/diff-ask/<version>/
 rsync -a --delete --exclude node_modules diff-ask/ …/diff-ask/<version>/
-# 4) registry (WITH A BACKUP): version + installPath of the diff-ask@dev-… entry
-cp ~/.zcode/cli/plugins/installed_plugins.json ~/.zcode/cli/plugins/installed_plugins.json.bak
-# …and edit the JSON (version, installPath, updatedAt)
-# 5) restart ZCode (the panel is served from the cache at startup).
+cp ~/.zcode/cli/plugins/installed_plugins.json ~/.zcode/cli/plugins/installed_plugins.json.bak-<stamp>
+# …registry: version + installPath + updatedAt of the diff-ask@dev-… entry
 ```
 
 Alternative via UI: version bump in `plugin.json` + `marketplace.json` →

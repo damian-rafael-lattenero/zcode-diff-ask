@@ -144,12 +144,14 @@ Install via UI: ZCode → Plugin Marketplace → Add → point at this repo →
 Personal → dev-zcode-diff-ask-… → Diff Ask → Install. Restart ZCode after
 every update (the panel is served from the cache at startup).
 
-Install via script (the whole chain, see
-[TESTING.md](docs/TESTING.md#installing-a-new-version-the-whole-chain)): rsync
-to the marketplace copy
-(`~/.zcode/cli/plugins/marketplaces/dev-…/`), create
-`~/.zcode/cli/plugins/cache/dev-…/diff-ask/<version>/`, and patch
-`installed_plugins.json` (with a backup).
+Install via script: `npm run install:local` (after `npm run build`) — it
+derives the version from `plugin.json`, the marketplace id from the registry
+and the cache path from both, refuses a panel whose build stamp is not the
+version, and backs `installed_plugins.json` up before patching it. `--dry-run`
+shows the plan; `--version X` overrides the release. Restart ZCode after every
+update (the panel is served from the cache at startup). The manual chain it
+replaces is in
+[TESTING.md](docs/TESTING.md#installing-a-new-version-the-whole-chain).
 
 Other commands: `npm run check` (the server's MCP contract over stdio),
 `diff-ask/dist/dev.html` (the panel's visual harness without the app).
