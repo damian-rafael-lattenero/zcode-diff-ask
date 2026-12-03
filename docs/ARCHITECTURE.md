@@ -208,7 +208,7 @@ recount (`langCounts`) using the same marks with file counts, full breakdown
 in the title. Sources and licenses: `src/icons/NOTICE.md`.
 
 **Name-first headers + contrast (0.13.0)**: the header reads
-`[chevron][status chip][language mark] NAME  directory…  +N −M` — the file
+`[chevron][status chip][language mark] NAME  directory…  📋  +N −M` — the file
 name is bold and primary, the directory is muted at its right (both truncate
 independently; the tooltip keeps the full path, and a rename shows
 `old → new` as the name). On dark themes the generator's traits keep every
@@ -218,6 +218,19 @@ BRIGHTEST paint is still dark (`dark`, e.g. YAML's dark red, Gradle's #02303a)
 gets `filter: brightness(1.6) saturate(1.05)`. The traits are computed once by
 `npm run icons` (paint colors only — never metadata like `color="#000"`),
 not at runtime.
+
+**📋 copy the full path (0.18.0)**: the button sits inside the path group, right
+after the directory, so the header reads name · path · copy. It copies the
+file's REAL absolute path, which is the SERVER's answer (`absPathOf` in
+server.mjs: `_src.abs` when the entry knows it — turns, outside-git, app
+checkpoints — else workspace + the relative path) shipped per file as
+`absPath`; the panel's own `absPathOf` (lib.js) covers older payloads and
+refuses to invent anything for a `~/` path, because a wrong path on the
+clipboard is worse than no button. Copying tries
+`navigator.clipboard.writeText` first and falls back to the textarea +
+`execCommand` path a sandboxed iframe still honours; the ✓ appears only when
+the write resolved, and a click never collapses the file (the header's own
+handler ignores buttons).
 
 Every decoration pass (`markChangedWords`) is:
 1. **Pre-gate** (ALWAYS runs): pair the same change's dels↔adds, reset the
@@ -294,6 +307,17 @@ the old↔new alignment. Per line:
 The result is the file's new lines → `write_file` with `base` → a conflict
 impossible to override (§3) → the panel self-refreshes (do not wait for the
 watcher: macOS fs.watch swallows events — a hard lesson).
+
+**A conflict is retried once, from the fresh file (0.18.0).** The disk can move
+between the panel's read and the write (a late refresh after the previous
+revert, the agent writing): the server answers `conflict` and, before 0.18.0,
+the user's ↩ ended in a shelve with the disk unchanged (the e2e caught it twice
+on the surgical path). A revert is now a RECIPE (entry → content): on conflict
+the panel forces a refresh, re-runs the recipe on the refreshed entry and writes
+once more. For painted fragments the recipe also re-verifies its anchors
+(`fragsAnchored`: the painted text must still sit at the same offsets) —
+refreshed lines that moved are refused with a chip instead of splicing the
+wrong characters. A second conflict still shelves: the agent wins.
 
 ### 5.4 Execution
 

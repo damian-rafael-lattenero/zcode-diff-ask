@@ -64,6 +64,7 @@ In-depth docs:
 | Refresh with short-circuit: identical payload → the DOM is not rebuilt | `payloadSig` (panel) |
 | ↑ahead/↓behind chips vs upstream in the working header (the "Unpushed" view was removed in 0.10.0; the info stays) | server (payload working) + panel |
 | Anchored questions ＋ (line, box range, file) | panel + skill |
+| **📋 the full path, one click** (0.18.0): every file header carries a copy button right after the name and directory — the clipboard gets the file's REAL absolute path on this machine (the server ships it per file as `absPath`; `absPathOf` covers old payloads and never guesses `~`), with a ✓ when it landed | `absPathOf` (lib) + `copyText` (panel) + server payload |
 | Revert per line (right rail), per selection, per file | `revertLines` (lib) |
 | **Surgical brush**: paint chars/words, coexistence by chars, Enter, cumulative brush without popups | `revertFrags` + `surgeryLine`/`restoreOldWords` (lib) |
 | ✏️ live editing (autosave 900ms, ⌘Z, ↩ discard, agent wins) | pierre's Editor + `write_file` |

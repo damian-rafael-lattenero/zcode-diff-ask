@@ -26,7 +26,7 @@ import {
   esc, extractLines, rangeLabel, quoteFor, diffTotals, buildAskMessage,
   compressRuns, linesLabel, quoteForRanges, revertLines, revertFrags,
   changedWordRanges, mergedOffToNew, newRangeToMergedSegs, wordRanges,
-  anchorStillValid, groupVisibility,
+  anchorStillValid, groupVisibility, absPathOf, fragsAnchored as libFragsAnchored,
 } from "./lib.js";
 import { styleForLang, extOf, langCounts } from "./lang-icons.js";
 import { langIdOf as langIdOf_, isColorable } from "./lang-map.js";
@@ -617,7 +617,15 @@ async function discardAllEdits() {
 // goes through write_file → same AGENT WINS policy (conflict = shelve/notice,
 // never overwrites). Reverting while the file is in ✏️ edit mode is blocked
 // (the editor has its own document state).
-async function writeReverted(entry, content, label) {
+// A revert is a RECIPE from a fresh entry to the content to write. When the
+// server reports a conflict, the disk moved under our base (a late refresh, the
+// agent writing) — the recipe is re-run on the REFRESHED entry ONCE instead of
+// shelving the user's ↩: the keys are new-side line numbers and stay valid, and
+// we never overwrite content we have not read (the agent's write is kept and
+// the revert recomputed from it).
+async function writeReverted(entry, recompute, label, retried = false) {
+  const content = recompute(entry);
+  if (typeof content !== "string") return; // recompute already explained why
   try {
     const res = await callTool("write_file", { path: entry.path, content, base: entry.fileData.after });
     const sc = res?.structuredContent;
@@ -630,7 +638,13 @@ async function writeReverted(entry, content, label) {
       refresh();
       return;
     }
-    if (sc?.conflict) return showEditBanner(sc.message ?? "The file changed on disk (the agent wins).", true);
+    if (sc?.conflict) {
+      if (retried) return showEditBanner(sc.message ?? "The file changed on disk (the agent wins).", true);
+      await refresh(true); // re-read the file that moved
+      const fresh = rendered.get(entry.path);
+      if (!fresh) return showEditBanner("The file changed on disk and left the view (the agent wins).", true);
+      return writeReverted(fresh, recompute, label, true);
+    }
     throw new Error(sc?.message ?? "write_file with no response");
   } catch (e) {
     chip(`⚠ revert ${entry.path}: ${e?.message ?? e}`);
@@ -654,7 +668,7 @@ async function revertWholeFile(entryIn) {
   if (refreshInFlight) await refreshInFlight.catch(() => {});
   const entry = rendered.get(entryIn.path) ?? entryIn;
   if (!revertGuard(entry)) return;
-  await writeReverted(entry, entry.fileData.before, `↩ ${entry.path} vuelto al original`);
+  await writeReverted(entry, (e) => e.fileData.before, `↩ ${entry.path} vuelto al original`);
 }
 
 // Revert EXACTLY the given lines (checkboxes or hover): the selected red
@@ -671,11 +685,6 @@ async function revertKeys(entryIn, keys) {
   if (refreshInFlight) await refreshInFlight.catch(() => {});
   const entry = rendered.get(entryIn.path) ?? entryIn;
   if (!revertGuard(entry)) return;
-  const diff = entry.fd?.getInputDiff?.();
-  if (!diff || diff.isPartial || !Array.isArray(diff.hunks)) {
-    chip("⚠ I do not have this file's alignment");
-    return;
-  }
   const selOld = new Set();
   const selNew = new Set();
   for (const k of keys) {
@@ -684,21 +693,33 @@ async function revertKeys(entryIn, keys) {
     else selOld.add(n);
   }
   if (!selOld.size && !selNew.size) return;
-  const afterLines = entry.fileData.after.split("\n");
-  const beforeLines = entry.fileData.before.split("\n");
-  const newLines = revertLines(beforeLines, afterLines, diff.hunks, selOld, selNew);
-  if (!newLines) {
-    chip("⚠ I could not rebuild the revert (inconsistent alignment)");
-    return;
-  }
-  // HONEST chip: if the rebuild is identical, those lines had no
-  // changes to revert (e.g. context selected on its own).
-  if (newLines.join("\n") === entry.fileData.after) {
-    chip("⚠ those lines have no changes to revert");
-    return;
-  }
-  const n = selOld.size + selNew.size;
-  await writeReverted(entry, newLines.join("\n"), `↩ ${n} line${n === 1 ? "" : "s"} reverted`);
+  // The recipe: rebuild from whichever entry is current (the same one, or the
+  // refreshed one after a conflict) — the keys do not change.
+  const recompute = (e) => {
+    const diff = e.fd?.getInputDiff?.();
+    if (!diff || diff.isPartial || !Array.isArray(diff.hunks)) {
+      chip("⚠ I do not have this file's alignment");
+      return null;
+    }
+    const afterLines = e.fileData.after.split("\n");
+    const beforeLines = e.fileData.before.split("\n");
+    const newLines = revertLines(beforeLines, afterLines, diff.hunks, selOld, selNew);
+    if (!newLines) {
+      chip("⚠ I could not rebuild the revert (inconsistent alignment)");
+      return null;
+    }
+    // HONEST chip: if the rebuild is identical, those lines had no
+    // changes to revert (e.g. context selected on its own).
+    if (newLines.join("\n") === e.fileData.after) {
+      chip("⚠ those lines have no changes to revert");
+      return null;
+    }
+    const n = selOld.size + selNew.size;
+    return { content: newLines.join("\n"), label: `↩ ${n} line${n === 1 ? "" : "s"} reverted` };
+  };
+  const built = recompute(entry);
+  if (!built) return;
+  await writeReverted(entry, (e) => recompute(e)?.content ?? null, built.label);
 }
 
 async function revertSelection(entry) {
@@ -2598,7 +2619,12 @@ function fragsToLib(entry) {
     // old frag (painted strikethrough): restore the old line — line/offA/offB
     // already come in the BEFORE file's language (fixed when painting the run)
     if (f.side === "old") {
-      if (Number.isFinite(f.line)) out.push({ side: "old", line: f.line, offA: f.offA, offB: f.offB });
+      if (Number.isFinite(f.line)) {
+        // `text` is the anchor a retry VERIFIES before writing again (a refresh
+        // can move the lines; offsets alone would splice the wrong characters).
+        const text = entry.beforeLines?.[f.line - 1]?.slice(f.offA, f.offB) ?? "";
+        out.push({ side: "old", line: f.line, offA: f.offA, offB: f.offB, text });
+      }
       continue;
     }
     for (let i = f.firstRowIdx; i <= f.lastRowIdx; i++) {
@@ -2614,11 +2640,16 @@ function fragsToLib(entry) {
       if (b <= a) continue;
       const line = parseInt(row.dataset.line, 10);
       const side = row.dataset.lineType === "change-deletion" ? "old" : "new";
-      out.push({ side, line, offA: a, offB: b });
+      out.push({ side, line, offA: a, offB: b, text: nt.slice(a, b) });
     }
   }
   return out;
 }
+
+/** Do the painted fragments still sit on the same characters? A retry after a
+ *  conflict re-runs the revert on REFRESHED lines — if any anchor's text moved,
+ *  writing would splice the wrong characters, so the retry refuses instead. */
+const fragsAnchored = (frags, entry) => libFragsAnchored(frags, entry.beforeLines, entry.afterLines);
 
 function fragRangeOf(entry) {
   const crows = contentRowsOf(entry);
@@ -2698,19 +2729,42 @@ async function revertPainted(entry) {
   if (entry.edit) return;
   const uiFrags = fragSel.get(entry.path) ?? [];
   if (!uiFrags.length) return;
-  const diff = entry.fd?.getInputDiff?.();
-  if (!diff || !Array.isArray(diff.hunks)) return chip("⚠ I do not have this file's alignment");
   const libFrags = fragsToLib(entry);
+  // The recipe: fragments are anchored to the file's lines; a refreshed entry
+  // re-runs it (the lib rebuilds from the CURRENT before/after).
+  const recompute = (e) => {
+    const diff = e.fd?.getInputDiff?.();
+    if (!diff || !Array.isArray(diff.hunks)) {
+      chip("⚠ I do not have this file's alignment");
+      return null;
+    }
+    // A retry runs on REFRESHED lines: the painted characters must still be
+    // there, or the splice would hit the wrong text.
+    if (!fragsAnchored(libFrags, e)) {
+      chip("⚠ the file changed under the painted selection — nothing reverted");
+      return null;
+    }
+    const res = revertFrags(e.beforeLines, e.afterLines, diff.hunks, libFrags);
+    if (!res) {
+      chip("⚠ I could not rebuild the revert (inconsistent alignment)");
+      return null;
+    }
+    if (res.noDiff) {
+      miniNotice("no diff selected");
+      return null;
+    }
+    return res.lines.join("\n");
+  };
   diagSel(`rev input: ${JSON.stringify(libFrags).slice(0, 150)}`);
-  const res = revertFrags(entry.beforeLines, entry.afterLines, diff.hunks, libFrags);
-  diagSel(`rev res: ${res?.noDiff ? "noDiff" : res?.lines ? "lines:" + res.lines.length : String(res)}`);
-  if (!res) return chip("⚠ I could not rebuild the revert (inconsistent alignment)");
-  if (res.noDiff) {
+  const content = recompute(entry);
+  if (content === null) {
+    diagSel("rev res: noDiff or inconsistent");
     clearFrags(entry);
-    return miniNotice("no diff selected");
+    return;
   }
+  diagSel(`rev res: lines:${content.split("\n").length}`);
   const n = uiFrags.length;
-  await writeReverted(entry, res.lines.join("\n"), `↩ surgical: ${n} fragment${n === 1 ? "" : "s"}`);
+  await writeReverted(entry, (e) => recompute(e), `↩ surgical: ${n} fragment${n === 1 ? "" : "s"}`);
   clearFrags(entry);
 }
 
@@ -3419,6 +3473,36 @@ function langIdOf(f) {
   return langIdOf_(p, getFiletypeFromFileName(p));
 }
 
+// ---- 📋 copy the full path (0.18.0) — the header's one-click edge
+const COPY_ICON = `<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M4.75 2A1.75 1.75 0 0 1 6.5.25h5.75A1.75 1.75 0 0 1 14 2v7.25a.75.75 0 0 1-1.5 0V2a.25.25 0 0 0-.25-.25H6.5A.25.25 0 0 0 6.25 2v.75a.75.75 0 0 1-1.5 0V2Z"/><path fill="currentColor" d="M2 4.75A1.75 1.75 0 0 1 3.75 3h5.5A1.75 1.75 0 0 1 11 4.75v8.5A1.75 1.75 0 0 1 9.25 15h-5.5A1.75 1.75 0 0 1 2 13.25Zm1.75-.25a.25.25 0 0 0-.25.25v8.5c0 .138.112.25.25.25h5.5a.25.25 0 0 0 .25-.25v-8.5a.25.25 0 0 0-.25-.25Z"/></svg>`;
+const CHECK_ICON = `<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M13.78 3.97a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.03a.75.75 0 1 1 1.06-1.06l2.72 2.72 6.72-6.72a.75.75 0 0 1 1.06 0Z"/></svg>`;
+
+// The clipboard edge: the async API when the host grants it (a sandboxed
+// iframe may not), else the textarea + execCommand path every webview still
+// honours. Answers whether the text landed — the button never lies with a ✓.
+async function copyText(text) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch { /* not permitted here: fall through */ }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.cssText = "position:fixed;top:0;left:0;opacity:0;pointer-events:none";
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, ta.value.length);
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 function renderFileInner(f) {  const section = document.createElement("section");
   section.className = "file" + (collapsedPaths.has(f.path) ? " collapsed" : "");
   document.getElementById("root").appendChild(section);
@@ -3434,6 +3518,7 @@ function renderFileInner(f) {  const section = document.createElement("section")
   head.innerHTML = `<span class="chev">▾</span><span class="chip s-${status === "?" ? "A" : status}"></span>
     <span class="lang-chip"></span>
     <span class="path"><span class="fname"></span><span class="fdir"></span></span>
+    <button class="ghost fcopy" title="Copy the full path" hidden></button>
     <span class="counts"></span>
     <span class="fh-spin" hidden title="Loading the file content…"></span>
     <button class="ghost fplus" title="Ask about this file">＋</button>`;
@@ -3463,6 +3548,28 @@ function renderFileInner(f) {  const section = document.createElement("section")
   const counts = head.querySelector(".counts");
   if (f.added !== undefined || f.deleted !== undefined)
     counts.textContent = `+${f.added ?? 0} −${f.deleted ?? 0}`;
+  // 📋 THE FULL PATH, one click (0.18.0): right after the name+directory, so
+  // "name, path, copy" reads as one unit. The path is the file's real one on
+  // this machine (server-computed `absPath`, with a documented fallback);
+  // no path → no button, never a guess (absPathOf explains the rule).
+  const copyBtn = head.querySelector(".fcopy");
+  const absPath = absPathOf(f, { workspace: currentWorkspace ?? diffData?.workspace });
+  if (absPath) {
+    copyBtn.hidden = false;
+    copyBtn.dataset.path = absPath; // the exact string the click copies (inspectable, e2e-checked)
+    copyBtn.title = `Copy the full path\n${absPath}`;
+    copyBtn.innerHTML = COPY_ICON;
+    copyBtn.addEventListener("click", async (e) => {
+      e.stopPropagation(); // the header toggles the file: copying must not
+      const ok = await copyText(absPath);
+      copyBtn.classList.toggle("copied", ok);
+      copyBtn.innerHTML = ok ? CHECK_ICON : COPY_ICON;
+      setTimeout(() => {
+        copyBtn.classList.remove("copied");
+        copyBtn.innerHTML = COPY_ICON;
+      }, 1200);
+    });
+  }
   const entry = {
     section, body: null, fd: null, path: f.path, patch: f.patch ?? "", fileData: f,
     beforeLines: typeof f.before === "string" ? f.before.split("\n") : null,

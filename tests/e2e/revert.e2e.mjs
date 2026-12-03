@@ -1137,12 +1137,28 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
     `readable programmatic fill (relative oklch, alpha 0.42): del=${JSON.stringify(mods.delBg.slice(0, 40))} add=${JSON.stringify(mods.addBg.slice(0, 40))}`);
   check(mods.strikes === 0, "no inline strikethroughs and no version mix on a single row");
 //   // toolbar order (spec Damian 28/10): ↩file · ＋ · ✏️ · ? · ↩multiline
+//   // 0.18.0: 📋 copy (the full path) rides first, right after the path text.
   const btnOrder = await evalJs(`(() => {
     const e = [...__DA.rendered.values()].find((x) => x.path === ${JSON.stringify(PARSER_PY)});
     return [...e.section.querySelector(".file-head").querySelectorAll("button")].map((b) => b.className.replace("ghost ", ""));
   })()`);
-  check(JSON.stringify(btnOrder) === JSON.stringify(["frev", "fplus", "fedit"]),
-    `toolbar order (3 buttons, no ? and no ↩↩): ↩file · ＋ · ✏️ (${JSON.stringify(btnOrder)})`);
+  check(JSON.stringify(btnOrder) === JSON.stringify(["fcopy", "frev", "fplus", "fedit"]),
+    `toolbar order (4 buttons, no ? and no ↩↩): 📋 · ↩file · ＋ · ✏️ (${JSON.stringify(btnOrder)})`);
+//   // 📋 copy the full path (0.18.0): the header carries the REAL absolute
+//   // path (data-path = the exact string the click copies) and clicking it
+//   // never collapses the file (the header's toggle ignores buttons).
+  const copyProbe = await evalJs(`(() => {
+    const e = [...__DA.rendered.values()].find((x) => x.path === ${JSON.stringify(PARSER_PY)});
+    const b = e.section.querySelector(".file-head .fcopy");
+    const before = e.section.classList.contains("collapsed");
+    b.click();
+    return { hidden: b.hidden, path: b.dataset.path ?? "", before,
+      after: e.section.classList.contains("collapsed") };
+  })()`);
+  check(!copyProbe.hidden && copyProbe.path.startsWith("/") && copyProbe.path.endsWith("parser.py"),
+    `📋 carries the file's REAL absolute path (${JSON.stringify(copyProbe.path)})`);
+  check(copyProbe.before === false && copyProbe.after === false,
+    "📋 clicking copy never collapses or expands the file");
   await shot("12-diff-clasico-github.png");
 
 //   // EXACT MARKS of the ask (bug Damian 28/10: two words from

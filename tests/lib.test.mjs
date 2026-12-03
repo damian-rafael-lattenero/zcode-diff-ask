@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {
   esc, extractLines, rangeLabel, quoteFor, diffTotals, buildAskMessage,
   compressRuns, linesLabel, quoteForRanges, revertLines, anchorStillValid,
-  groupVisibility,
+  groupVisibility, absPathOf, fragsAnchored,
 } from "../diff-ask/ui/src/lib.js";
 
 const PATCH = [
@@ -295,4 +295,46 @@ test("groupVisibility: re-expanding the parent restores every child exactly as t
   assert.deepEqual(fold(entries, new Set(["a", "a:src"])), [true, false, false, false, false]);
   // parent re-opens: back to the folder-level fold, nothing lost
   assert.deepEqual(fold(entries, new Set(["a:src"])), [true, true, false, true, true]);
+});
+
+test("absPathOf: the server's absPath wins, then what the fields can prove", () => {
+  // THE truth: the server computed it where the filesystem lives.
+  assert.equal(absPathOf({ path: "label/src/a.ts", absPath: "/real/root/src/a.ts" }), "/real/root/src/a.ts");
+  // repo-backed turn entry: root + the path without its label
+  assert.equal(
+    absPathOf({ path: "repo-a/src/a.ts", repo: "/Users/x/repo-a", repoLabel: "repo-a" }),
+    "/Users/x/repo-a/src/a.ts",
+  );
+  // an absolute path is already one
+  assert.equal(absPathOf({ path: "/abs/p.ts" }), "/abs/p.ts");
+  // relative to the workspace of the payload (a trailing slash does not double)
+  assert.equal(absPathOf({ path: "src/a.ts" }, { workspace: "/w/" }), "/w/src/a.ts");
+  // never guess HOME: a ~/ path without absPath copies nothing
+  assert.equal(absPathOf({ path: "~/notes.md", repoLabel: "Outside git" }), "");
+  // nothing to say → empty, the button hides
+  assert.equal(absPathOf({}), "");
+  assert.equal(absPathOf({ path: "src/a.ts" }), "", "no workspace, no guess");
+});
+
+test("absPathOf: a repo WITHOUT its label does not fabricate a join", () => {
+  // path not under the label: the repo cannot explain it → fall through to ws
+  assert.equal(
+    absPathOf({ path: "other/a.ts", repo: "/r", repoLabel: "lab" }, { workspace: "/w" }),
+    "/w/other/a.ts",
+  );
+});
+
+test("fragsAnchored: a retry refuses when the painted characters moved", () => {
+  const frag = { side: "new", line: 2, offA: 4, offB: 9, text: "delta" }; // "reg delta"
+  // still there → the retry may write
+  assert.equal(fragsAnchored([frag], [], ["a", "reg delta", "b"]), true);
+  // the same word moved to another offset → refuse (the splice would miss)
+  assert.equal(fragsAnchored([frag], [], ["a", "delta", "b"]), false, "same text, other offset");
+  assert.equal(fragsAnchored([frag], [], ["a"]), false, "line gone");
+  // old side checks the BEFORE lines, never the after ones
+  const oldFrag = { side: "old", line: 1, offA: 0, offB: 5, text: "alpha" };
+  assert.equal(fragsAnchored([oldFrag], ["alpha", "b"], ["x"]), true);
+  assert.equal(fragsAnchored([oldFrag], ["ALPHA"], []), false);
+  // nothing painted → nothing to refuse
+  assert.equal(fragsAnchored([], [], []), true);
 });

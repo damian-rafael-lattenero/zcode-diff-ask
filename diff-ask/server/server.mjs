@@ -299,6 +299,27 @@ function readWorkFile(p, cwd) {
 // The heart shared by every "vs a base" mode: file list in (name-status +
 // untracked), out each one with before/after (if it fits the budget) or a
 // fallback -U10 patch, plus added/deleted/binary.
+/**
+ * Absolute path of a file entry, as the panel's header copy button needs it
+ * (0.18.0). One answer computed where the truth is, instead of the panel
+ * rebuilding it from repo labels and `~` conventions:
+ *   · a source-backed entry knows its own absolute path (`_src.abs`: turn
+ *     files, "outside git" files, app checkpoints);
+ *   · otherwise the path is relative to the workspace of that payload.
+ * "" when neither holds — the panel then hides the button instead of copying a
+ * path that does not exist.
+ * @param {{path?: string, _src?: {abs?: string}}} f
+ * @param {string} ws
+ * @returns {string}
+ */
+export function absPathOf(f, ws = "") {
+  if (f?._src?.abs) return f._src.abs;
+  const rel = String(f?.path ?? "");
+  if (!rel) return "";
+  if (path.isAbsolute(rel)) return rel;
+  return ws ? path.join(ws, rel) : "";
+}
+
 export async function enrichFiles({ entries, numstat, getBefore, getAfter, buildPatches, cwd, withContent = true }) {
   let truncated = false;
   let budget = MAX_PATCH_BYTES;
@@ -632,7 +653,7 @@ export async function buildDiff({ includePatches = true, workspace = activeWorks
     dirty: files.length > 0,
     truncated: pruned.truncated,
     fileCount: files.length,
-    files: pruned.files,
+    files: pruned.files.map((f) => ({ ...f, absPath: absPathOf(f, ws) })),
     generatedAt: new Date().toISOString(),
   };
 }
@@ -1773,9 +1794,12 @@ async function buildTurnBundle(id, { workspace = activeWorkspace, resolveFocus =
     // (it carried the app item — before/after TWICE in the old payload) and
     // never rides the wire.
     ...(withContent ? {} : { light: true }),
-    files: pruned.files.map(({ _src, ...f }) =>
-      withContent ? f : { ...f, ...(f.binary || f.gone ? {} : { deferred: true }) },
-    ),
+    files: pruned.files.map(({ _src, ...f }) => ({
+      ...f,
+      // The copy button's truth (0.18.0): the entry's own absolute path.
+      absPath: _src?.abs ?? "",
+      ...(withContent ? {} : f.binary || f.gone ? {} : { deferred: true }),
+    })),
     generatedAt: new Date().toISOString(),
   };
   return { payload, entries };
@@ -2124,7 +2148,7 @@ export async function buildCommitDiff(ref, { workspace = activeWorkspace } = {})
     dirty: false,
     truncated: pruned.truncated,
     fileCount: files.length,
-    files: pruned.files,
+    files: pruned.files.map((f) => ({ ...f, absPath: absPathOf(f, ws) })),
     generatedAt: new Date().toISOString(),
   };
 }

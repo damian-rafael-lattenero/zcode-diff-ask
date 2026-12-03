@@ -139,7 +139,7 @@ button.ghost { background: transparent; }
   text-overflow: ellipsis;
 }
 .file-head .fdir {
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   min-width: 0;
   font-weight: 500;
   color: var(--muted);
@@ -147,6 +147,26 @@ button.ghost { background: transparent; }
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* 📋 copy the full path (0.18.0): right after the directory so the header
+   reads as one unit — name, path, copy. Quiet until the header is hovered. */
+.file-head .fcopy {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 5px;
+  color: var(--muted);
+  opacity: 0;
+  transition: opacity 0.12s ease, color 0.12s ease;
+}
+.file-head:hover .fcopy,
+.file-head .fcopy:focus-visible,
+.file-head .fcopy.copied { opacity: 1; }
+.file-head .fcopy:hover { color: var(--text); }
+.file-head .fcopy.copied { color: var(--chip-add); }
+/* `hidden` must WIN over the display above: a file with no absolute path gets
+   no button at all, not an empty square that shifts the header. */
+.file-head .fcopy[hidden] { display: none; }
 .file-head .counts {
   color: var(--muted);
   font-size: 12px;

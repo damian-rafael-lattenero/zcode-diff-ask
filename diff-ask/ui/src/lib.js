@@ -180,6 +180,41 @@ export function revertLines(beforeLines, afterLines, hunks, selOld, selNew) {
 }
 
 // Real diff totals for the header: +/- lines and files by status.
+// Absolute path of a file entry, for the header's copy button (0.18.0). The
+// server owns the truth and ships `absPath`; this fallback covers payloads
+// without it, in order of what each field can prove:
+//   · a repo-backed entry carries `repo` (absolute root) and `repoLabel`
+//     ("label/rel" is its path) → root + the path without the label;
+//   · an absolute path is copied as-is;
+//   · a `~/` path is NEVER guessed — the panel does not know $HOME, and a
+//     wrong path on the clipboard is worse than no button;
+//   · otherwise the workspace root + the relative path.
+export function absPathOf(file, ctx = {}) {
+  const known = String(file?.absPath ?? "");
+  if (known) return known;
+  const rel = String(file?.path ?? "");
+  if (!rel) return "";
+  const label = String(file?.repoLabel ?? "");
+  const repo = String(file?.repo ?? "").replace(/\/+$/, "");
+  if (repo && label && rel.startsWith(`${label}/`)) return `${repo}/${rel.slice(label.length + 1)}`;
+  if (rel.startsWith("~/")) return "";
+  if (rel.startsWith("/")) return rel;
+  const ws = String(ctx.workspace ?? "").replace(/\/+$/, "");
+  return ws ? `${ws}/${rel}` : "";
+}
+
+// Do painted fragments still sit on the same characters? A revert retried after
+// a disk conflict re-runs on REFRESHED lines: if an anchor's text moved, the
+// splice would hit the wrong characters, so the retry must refuse instead.
+// `frags` carry {side, line, offA, offB, text} (fragsToLib builds them).
+export function fragsAnchored(frags, beforeLines, afterLines) {
+  return (frags ?? []).every((f) => {
+    const lines = f.side === "old" ? beforeLines : afterLines;
+    const line = lines?.[f.line - 1];
+    return typeof line === "string" && line.slice(f.offA, f.offB) === f.text;
+  });
+}
+
 // The counts arrive as STRINGS (git numstat) and may be missing (binaries,
 // truncated) — NaN does not add.
 export function diffTotals(files) {
