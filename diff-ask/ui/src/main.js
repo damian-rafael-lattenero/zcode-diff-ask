@@ -3517,8 +3517,7 @@ function renderFileInner(f) {  const section = document.createElement("section")
   const badge = styleForLang(langId, ext);
   head.innerHTML = `<span class="chev">▾</span><span class="chip s-${status === "?" ? "A" : status}"></span>
     <span class="lang-chip"></span>
-    <span class="path"><span class="fname"></span><span class="fdir"></span></span>
-    <button class="ghost fcopy" title="Copy the full path" hidden></button>
+    <span class="path"><span class="fname"></span><span class="fdir"></span><button class="ghost fcopy" title="Copy the full path" hidden></button></span>
     <span class="counts"></span>
     <span class="fh-spin" hidden title="Loading the file content…"></span>
     <button class="ghost fplus" title="Ask about this file">＋</button>`;

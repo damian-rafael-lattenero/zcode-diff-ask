@@ -147,16 +147,20 @@ button.ghost { background: transparent; }
   overflow: hidden;
   text-overflow: ellipsis;
 }
-/* 📋 copy the full path (0.18.0): right after the directory so the header
-   reads as one unit — name, path, copy. Quiet until the header is hovered. */
+/* 📋 copy the full path (0.18.0, re-placed 0.19.1): INSIDE the path group,
+   right after the directory, so the header reads as one unit — name, path,
+   copy — instead of an icon floating at the header's right edge. Always
+   visible (subtle) so the composition does not jump on hover. */
 .file-head .fcopy {
   flex: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 1px 5px;
+  align-self: center;
+  margin-left: 1px;
+  padding: 1px 4px;
   color: var(--muted);
-  opacity: 0;
+  opacity: 0.45;
   transition: opacity 0.12s ease, color 0.12s ease;
 }
 .file-head:hover .fcopy,
