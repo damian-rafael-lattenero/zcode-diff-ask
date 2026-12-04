@@ -28,7 +28,7 @@ import readline from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import zlib from "node:zlib";
 import { foldTurnEvent, reopenWindows, sliceByWindow, TURN_OPEN_MAX_MS, PROMPT_MAX, REPLY_MAX, TURN_LANES_CAP } from "./turn-fold.mjs";
-import { appTurnFiles } from "./app-store.mjs";
+import { appTurnFiles, appTurnRecords } from "./app-store.mjs";
 import { catBatchShow } from "./git-batch.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -1389,6 +1389,77 @@ function sidTurns(scopeSid) {
   return readTurnFiles().filter((t) => String(t.sid ?? "") === sid);
 }
 
+// ---- the app's own turn list joins the tap's (0.19.0) ---------------------
+// The tap only records turns that FIRED the prompt hook; the fork skips it for
+// background-task notifications, subagent responses and other model-only
+// inputs, so those turns were invisible. appTurnRecords derives them from the
+// app's own checkpoints (every turn, however it started). Tap turns KEEP their
+// ids and prompts (stable, and the reply text lives there); a derived turn is
+// added only when its checkpoint window overlaps NO tap turn.
+//
+// Deleting works on both: a derived turn has no tap file, so the deletion is a
+// WINDOW tombstone — any record (tap or derived) whose window overlaps it is
+// hidden, which is what keeps the two representations of one turn from
+// resurrecting each other.
+const DELETED_TURNS = path.join(DA_STATE_DIR, "deleted-turns.json");
+let deletedCache = null; // { mtimeMs, rows }
+
+function deletedTurnRows() {
+  try {
+    const st = fs.statSync(DELETED_TURNS);
+    if (deletedCache?.mtimeMs === st.mtimeMs) return deletedCache.rows;
+    const rows = JSON.parse(fs.readFileSync(DELETED_TURNS, "utf8"));
+    deletedCache = { mtimeMs: st.mtimeMs, rows: Array.isArray(rows) ? rows : [] };
+    return deletedCache.rows;
+  } catch {
+    return [];
+  }
+}
+
+function isDeletedTurn(rec) {
+  const s = Date.parse(rec.startedAt ?? "") || 0;
+  const e = Date.parse(rec.stoppedAt ?? "") || s;
+  return deletedTurnRows().some((t) => {
+    if (t.id === rec.id) return true;
+    // A deletion belongs to ONE task: another session's turn in the same
+    // window is not hidden by it.
+    if (t.sid && rec.sid && t.sid !== rec.sid) return false;
+    const a = Date.parse(t.startedAt ?? "") || 0;
+    const b = Date.parse(t.stoppedAt ?? "") || a;
+    return s <= b && e >= a;
+  });
+}
+
+function tombstoneTurn(rec) {
+  const rows = [
+    ...deletedTurnRows(),
+    { id: rec.id, sid: rec.sid ?? "", startedAt: rec.startedAt, stoppedAt: rec.stoppedAt },
+  ];
+  fs.mkdirSync(DA_STATE_DIR, { recursive: true });
+  fs.writeFileSync(DELETED_TURNS, JSON.stringify(rows));
+  deletedCache = null;
+}
+
+async function sidTurnsAsync(scopeSid) {
+  const sid = scopeSid || currentSid();
+  const tap = sidTurns(scopeSid);
+  if (!sid) return tap.filter((t) => !isDeletedTurn(t));
+  const app = await appTurnRecords({ sid });
+  if (!app) return tap.filter((t) => !isDeletedTurn(t));
+  const tapWindows = tap.map((t) => {
+    const s = Date.parse(t.startedAt ?? "") || 0;
+    return [s, Date.parse(t.stoppedAt ?? "") || s];
+  });
+  const extra = app.filter((r) => {
+    const s = Date.parse(r.startedAt);
+    const e = Date.parse(r.stoppedAt);
+    return !tapWindows.some(([a, b]) => s <= b && e >= a);
+  });
+  return [...tap, ...extra]
+    .filter((t) => !isDeletedTurn(t))
+    .sort((a, b) => Date.parse(b.stoppedAt) - Date.parse(a.stoppedAt));
+}
+
 function turnFileCount(rec) {
   // The outside count rides the same read-time noise drop as buildTurnDiff
   // (0.10.9): old records stored daemon plumbing — the list row must not
@@ -1666,10 +1737,11 @@ async function buildTurnBundle(id, { workspace = activeWorkspace, resolveFocus =
         };
     rec = { id: "latest", workspace: lane.cwd, prompt: lane.prompt, reply: "", startedAt, stoppedAt };
   } else {
-    rec = sidTurns(scopeSid).find((t) => t.id === id) ?? null;
+    const saved = await sidTurnsAsync(scopeSid);
+    rec = saved.find((t) => t.id === id) ?? null;
     if (!rec && id === "latest") {
       // no open turn (for this session): the session's last saved turn
-      rec = sidTurns(scopeSid)[0] ?? null;
+      rec = saved[0] ?? null;
     }
     // Read-time attribution (0.10.6): records stored BEFORE the territory
     // rules carry repos captured machine-wide — drop repos that are OTHER
@@ -1884,10 +1956,18 @@ export async function listTurns({ skip = 0, limit = TURN_PAGE, sid: scopeSid } =
   // carries no request context, and the cached sid is whoever called any
   // tool last; the panel's view must follow ITS OWN task, always (0.10.8).
   const sid = scopeSid || currentSid();
-  const recs = sidTurns(scopeSid);
   // The live turn only belongs to this view when it is THIS session's turn
   // (global mode serves the newest open lane — the last-processed window).
   const live = liveLane(sid);
+  const recs = (await sidTurnsAsync(scopeSid)).filter((r) => {
+    // The running turn is ALREADY the live row: its derived record is the one
+    // that STARTS inside the live window (its first checkpoint comes after the
+    // prompt). A turn that ENDED at the live prompt — the one it superseded —
+    // starts before it and stays: filtered by START, never by end.
+    if (!live) return true;
+    const s = Date.parse(r.startedAt ?? "") || 0;
+    return s < live.startMs - 1000;
+  });
   const total = recs.length + (live ? 1 : 0);
   const from = Math.max(0, Math.min(Number(skip) || 0, total));
   const lim = Math.max(1, Math.min(Number(limit) || TURN_PAGE, 100));
@@ -1932,12 +2012,15 @@ export async function listTurns({ skip = 0, limit = TURN_PAGE, sid: scopeSid } =
 
 export async function deleteTurn(id, { workspace = activeWorkspace } = {}) {
   await inboxLane.catch(() => {}); // no in-flight finalize may resurrect the file
-  const rec = sidTurns().find((t) => t.id === id);
+  const rec = (await sidTurnsAsync()).find((t) => t.id === id);
   if (!rec) return { error: "unknown_turn", message: `I could not find turn "${id}".` };
   try {
     fs.rmSync(path.join(TURNS2_DIR, `${rec.id}.json`), { force: true });
   } catch { /* gone already */ }
-  return { ok: true, remaining: sidTurns().length };
+  // A turn the app derived has no tap file: the tombstone (by window) hides it
+  // and any tap record of the same window, so neither representation comes back.
+  tombstoneTurn(rec);
+  return { ok: true, remaining: (await sidTurnsAsync()).length };
 }
 
 export async function clearTurns({ workspace = activeWorkspace } = {}) {
@@ -1955,6 +2038,10 @@ export async function clearTurns({ workspace = activeWorkspace } = {}) {
   // known session it must NOT nuke every other task's history. Its own
   // live lane dies with the view (dropped, never persisted as a record).
   openTurns.delete(sid);
+  // The app-derived turns have no tap file: tombstone their windows BEFORE the
+  // tap records go, so "delete all" of a task also covers the turns the tap
+  // never saw (0.19.0) and nothing is derived back.
+  for (const t of (await appTurnRecords({ sid })) ?? []) tombstoneTurn(t);
   let remaining = 0;
   for (const t of readTurnFiles()) {
     if (String(t.sid ?? "") === sid) {
@@ -1981,7 +2068,7 @@ export async function clearTurns({ workspace = activeWorkspace } = {}) {
 const SUGGEST_LOOKBACK = 10; // newest turns searched for one that wrote files
 
 export async function suggestWorkspace() {
-  const recs = sidTurns();
+  const recs = await sidTurnsAsync();
   const rec = recs[0] ?? null;
   if (!rec) return { ok: true, turnId: null, workspace: null, reason: "no_turns" };
   let appKnown = false;

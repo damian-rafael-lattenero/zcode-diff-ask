@@ -53,12 +53,21 @@ export function createAppStore(dir) {
   const artifacts = path.join(dir, "artifacts");
   const db = new DatabaseSync(dbPath);
   db.exec(`
-    create table session (id text primary key, title text);
+    create table session (id text primary key, title text, directory text);
     create table session_entry (
       id text primary key, session_id text not null, type text not null,
       time_created integer not null, data text not null
     );
     create index session_entry_session_type_idx on session_entry(session_id, type);
+    create table message (
+      id text primary key, session_id text not null, time_created integer not null,
+      time_updated integer not null, data text not null, sequence integer
+    );
+    create table part (
+      id text primary key, message_id text not null, session_id text not null,
+      time_created integer not null, data text not null, sequence integer
+    );
+    create index part_message_idx on part(message_id);
     create table turn_usage (
       session_id text not null, turn_id text, trace_id text,
       user_message_id text, status text not null, started_at integer not null,
@@ -72,8 +81,32 @@ export function createAppStore(dir) {
     env: { ZCODE_DIFF_ASK_APP_DB: dbPath, ZCODE_DIFF_ASK_APP_ARTIFACTS: artifacts },
     dbPath,
     artifacts,
-    know(sid) {
-      db.prepare("insert or ignore into session (id) values (?)").run(sid);
+    know(sid, directory = null) {
+      db.prepare("insert or ignore into session (id, directory) values (?, ?)").run(sid, directory);
+      if (directory) db.prepare("update session set directory = ? where id = ?").run(directory, sid);
+    },
+    // A user prompt exactly as the app stores it: the message row + its text
+    // part. Returns the message id checkpoints point at.
+    prompt(sid, atMs, text) {
+      const id = `msg_${randomUUID()}`;
+      db.prepare("insert into message (id, session_id, time_created, time_updated, data, sequence) values (?, ?, ?, ?, ?, ?)").run(
+        id, sid, atMs, atMs, JSON.stringify({ role: "user", agent: "zcode-agent" }), 1,
+      );
+      db.prepare("insert into part (id, message_id, session_id, time_created, data, sequence) values (?, ?, ?, ?, ?, ?)").run(
+        `part_${randomUUID()}`, id, sid, atMs, JSON.stringify({ type: "text", text }), 1,
+      );
+      return id;
+    },
+    // The assistant's answer under one prompt (its summary in the turn list).
+    answer(sid, atMs, userMessageId, text) {
+      const id = `msg_${randomUUID()}`;
+      db.prepare("insert into message (id, session_id, time_created, time_updated, data, sequence) values (?, ?, ?, ?, ?, ?)").run(
+        id, sid, atMs, atMs, JSON.stringify({ role: "assistant", parentID: userMessageId }), 2,
+      );
+      db.prepare("insert into part (id, message_id, session_id, time_created, data, sequence) values (?, ?, ?, ?, ?, ?)").run(
+        `part_${randomUUID()}`, id, sid, atMs, JSON.stringify({ type: "text", text }), 1,
+      );
+      return id;
     },
     // One app turn window (turn_usage) with its session title — the exact
     // columns the turns tool reads.
@@ -84,8 +117,9 @@ export function createAppStore(dir) {
       ).run(sid, status, fromMs, toMs, toMs - fromMs);
     },
     // One workspace checkpoint exactly as the app persists it: a
-    // tool-result artifact plus its session_entry row.
-    checkpoint(sid, atMs, toolName, files) {
+    // tool-result artifact plus its session_entry row. `messageId` is the
+    // prompt message the checkpoint points at (the app's payload.messageId).
+    checkpoint(sid, atMs, toolName, files, { messageId = null, turnId = null } = {}) {
       const id = `tool-result-${randomUUID()}`;
       const call = `call_${++calls}`;
       fs.mkdirSync(path.join(artifacts, sid), { recursive: true });
@@ -107,8 +141,12 @@ export function createAppStore(dir) {
         atMs,
         JSON.stringify({
           eventId: id,
-          payload: { scope: "workspace", snapshotRef: `zcode-artifact://${sid}/${id}` },
-          turnId: `turn_${sid}_${Math.floor(atMs / 60_000)}`,
+          payload: {
+            scope: "workspace",
+            snapshotRef: `zcode-artifact://${sid}/${id}`,
+            ...(messageId ? { messageId } : {}),
+          },
+          turnId: turnId ?? `turn_${sid}_${Math.floor(atMs / 60_000)}`,
         }),
       );
       return path.join(artifacts, sid, `${call}-${id}.json`);

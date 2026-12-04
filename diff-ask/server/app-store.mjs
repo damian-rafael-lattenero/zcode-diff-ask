@@ -118,3 +118,169 @@ export async function appTurnFiles({ sid, fromMs, toMs }) {
     }
   }
 }
+
+// ---- the turn list from the app's own store (0.19.0) ----------------------
+//
+// Denotation: a turn is a group of the session's workspace checkpoints by
+// turnId. The tap (UserPromptSubmit/Stop hooks) only sees turns that STARTED
+// through the prompt hook — and the fork deliberately skips it for background
+// task notifications, subagent responses and other model-only inputs, so those
+// turns were invisible (report 04/12: qwen_index's last turn missing). The app
+// records EVERY turn in its own store; this reads it.
+//
+// Per turn: the prompt is the text of the user message the checkpoint points
+// at (payload.messageId → message → part), the reply is the last assistant
+// text under that same parent. Windows come from the checkpoints themselves.
+
+/** `in (?, …)` chunks: SQLite caps the bound parameters per statement. */
+const CHUNK = 300;
+function chunked(list) {
+  const out = [];
+  for (let i = 0; i < list.length; i += CHUNK) out.push(list.slice(i, i + CHUNK));
+  return out;
+}
+
+/** Texts of many messages at once: messageId → joined part text. */
+function textsOfMessages(db, messageIds) {
+  const out = new Map();
+  for (const chunk of chunked(messageIds)) {
+    const marks = chunk.map(() => "?").join(",");
+    try {
+      const rows = db
+        .prepare(`select message_id, data from part where message_id in (${marks}) order by sequence`)
+        .all(...chunk);
+      for (const row of rows) {
+        let text = "";
+        try {
+          text = JSON.parse(row.data).text ?? "";
+        } catch {
+          /* a part whose shape moved: skip it */
+        }
+        out.set(row.message_id, (out.get(row.message_id) ?? "") + text);
+      }
+    } catch {
+      /* older stores have no part table: prompts stay empty */
+    }
+  }
+  return out;
+}
+
+/** The last assistant answer under each prompt: userMessageId → reply text. */
+function repliesOfMessages(db, sid, userMessageIds) {
+  const out = new Map();
+  const last = new Map(); // userMessageId → assistant message id (latest wins)
+  for (const chunk of chunked(userMessageIds)) {
+    const marks = chunk.map(() => "?").join(",");
+    let rows;
+    try {
+      // ONE scan per chunk of the session's assistant messages; the parent link
+      // and the role live inside `data`, so they are read in SQL (json_extract),
+      // not by parsing thousands of rows in JS.
+      rows = db
+        .prepare(
+          `select id, json_extract(data, '$.parentID') as pid, time_updated
+           from message
+           where session_id = ? and json_extract(data, '$.role') = 'assistant'
+             and json_extract(data, '$.parentID') in (${marks})
+           order by time_updated`,
+        )
+        .all(sid, ...chunk);
+    } catch {
+      return out;
+    }
+    for (const row of rows) if (row.pid) last.set(row.pid, row.id);
+  }
+  const texts = textsOfMessages(db, [...new Set(last.values())]);
+  for (const [pid, id] of last) out.set(pid, texts.get(id) ?? "");
+  return out;
+}
+
+const turnListCache = new Map(); // sid → { key, records }
+
+/**
+ * The app's turn records for one session, or null when the app does not know
+ * it (no session row, no checkpoints, no sqlite). Each record matches the
+ * tap's shape: id (the app's turnId), sid, workspace, prompt, reply,
+ * startedAt, stoppedAt, source:"app". A turn still RUNNING has stoppedAt = its
+ * latest checkpoint so far — the panel's next refresh sees it grow.
+ *
+ * Cost: a handful of queries for the WHOLE list (the per-turn lookups are
+ * batched — 89 turns cost ~1 s when each was its own query), then cached by
+ * the checkpoint set.
+ */
+export async function appTurnRecords({ sid }) {
+  if (!sid) return null;
+  const DatabaseSync = await loadSqlite();
+  if (!DatabaseSync) return null;
+  let db;
+  try {
+    db = new DatabaseSync(dbPath(), { readOnly: true });
+  } catch {
+    return null;
+  }
+  try {
+    const session = db.prepare("select directory from session where id = ?").get(sid);
+    if (!session) return null;
+    // Only what the grouping needs, extracted in SQL: parsing every
+    // checkpoint's full JSON in JS was a large slice of the cold cost.
+    const rows = db
+      .prepare(
+        `select time_created,
+                json_extract(data, '$.turnId') as turn_id,
+                json_extract(data, '$.payload.messageId') as message_id
+         from session_entry
+         where session_id = ? and type = ?
+         order by time_created`,
+      )
+      .all(sid, CHECKPOINT_TYPE);
+    if (!rows.length) return null;
+    // The cache key is the checkpoint set itself: count + last stamp.
+    const key = `${rows.length}:${rows.at(-1)?.time_created ?? 0}`;
+    if (turnListCache.get(sid)?.key === key) return turnListCache.get(sid).records;
+
+    const byTurn = new Map(); // turnId → { turnId, messageId, first, last }
+    for (const row of rows) {
+      const turnId = row.turn_id;
+      if (!turnId) continue;
+      const cur = byTurn.get(turnId) ?? {
+        turnId,
+        messageId: row.message_id ?? null,
+        first: row.time_created,
+        last: row.time_created,
+      };
+      cur.last = row.time_created;
+      if (!cur.messageId && row.message_id) cur.messageId = row.message_id;
+      byTurn.set(turnId, cur);
+    }
+    if (!byTurn.size) return null;
+    const turns = [...byTurn.values()];
+    const promptIds = [...new Set(turns.map((t) => t.messageId).filter(Boolean))];
+    const prompts = textsOfMessages(db, promptIds);
+    const replies = repliesOfMessages(db, sid, promptIds);
+    const workspace = session.directory ?? "";
+    const records = turns.map((t) => ({
+      id: t.turnId,
+      sid,
+      workspace,
+      prompt: (prompts.get(t.messageId) ?? "").trim(),
+      reply: (replies.get(t.messageId) ?? "").trim(),
+      startedAt: new Date(t.first).toISOString(),
+      stoppedAt: new Date(t.last).toISOString(),
+      source: "app",
+      repos: [],
+      outside: [],
+    }));
+    records.sort((a, b) => Date.parse(b.stoppedAt) - Date.parse(a.stoppedAt));
+    turnListCache.set(sid, { key, records });
+    if (turnListCache.size > MEMO_MAX) turnListCache.delete(turnListCache.keys().next().value);
+    return records;
+  } catch {
+    return null;
+  } finally {
+    try {
+      db.close();
+    } catch {
+      /* already closed */
+    }
+  }
+}

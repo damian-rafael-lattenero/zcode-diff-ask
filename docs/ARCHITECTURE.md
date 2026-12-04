@@ -119,6 +119,20 @@ power is `git` + `fs.watch`.
   cached per file by (mtime, size), so a new turn re-reads ONE file instead
   of the whole store (~2 s → ~50 ms on the live 8.7k-record store).
 
+**The turn list is the APP's, not only the tap's (0.19.0).** The hook tap
+(UserPromptSubmit/Stop) only records turns that FIRED the prompt hook — the
+fork deliberately skips it for background-task notifications, subagent
+responses and other model-only inputs (`skipUserPromptSubmitHooks`), so those
+turns were invisible: report 04/12, the qwen_index task's last turn missing
+while its checkpoints kept landing. `app-turn` derivation reads the app's own
+store: the session's workspace checkpoints grouped by `turnId` ARE the turns
+(prompt = the text of the message the checkpoint points at, window = first→last
+checkpoint), so a turn is listed however it started. Tap turns keep their ids
+and prompts; a derived turn is added only when its window overlaps none of
+them. Deleting a turn is a WINDOW tombstone scoped to its session
+(`deleted-turns.json`), so both representations disappear and neither can
+resurrect the other.
+
 **Reactivity**: `resources/subscribe` → `fs.watch` (worktree + `.git`,
 600 ms debounce) → it only notifies if the **git signature** changed (status
 + numstat + HEAD + upstream). The panel re-reads the resource when it
