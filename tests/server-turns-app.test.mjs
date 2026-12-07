@@ -174,7 +174,100 @@ test("the live turn is what the agent has written so far", async () => {
   assert.deepEqual((await buildTurnDiff("latest")).files.map((f) => f.path), live.files.map((f) => f.path));
 });
 
-test("only the turn's own checkpoints count — and a window that grew is re-read, never served stale", async () => {
+test("a turn lists the files its subagents wrote — the bot worktree case", async () => {
+  await clearTurns();
+  const { store, T, sid } = scene();
+  const A = makeRepo();
+  const W = makeRepo(); // the subagent's own worktree
+  await setActiveWorkspace(A);
+  await openTurn(sid, A, T, "spawn an agent");
+  const child = `sess_subagent_agent_${T.toString(36)}`;
+  store.spawn(sid, child, T + 5_000);
+  store.checkpoint(sid, T + 10_000, "Write", [written(path.join(A, "own.ts"), "o\n")]);
+  // The agent keeps writing AFTER the parent answered: still the turn's work.
+  store.checkpoint(child, T + 90_000, "Write", [written(path.join(W, "scripts/beacon.nu"), "# beacon\n")]);
+  await closeTurn(sid, A, T + 60_000);
+
+  const row = await recordOf("spawn an agent");
+  assert.deepEqual([row.fileCount, row.repoCount], [2, 2], "the row counts the agent's files too");
+  const d = await buildTurnDiff(row.id);
+  assert.deepEqual(
+    d.files.map((f) => f.path).sort(),
+    [`${path.basename(A)}/own.ts`, `${path.basename(W)}/scripts/beacon.nu`].sort(),
+  );
+  assert.equal(d.files.find((f) => f.path.includes("beacon.nu")).after, "# beacon\n");
+});
+
+test("a subagent's worktree that is already gone still groups under its repo label", async () => {
+  await clearTurns();
+  const { store, T, sid } = scene();
+  const A = makeRepo();
+  const W = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "da-wt-")), ".worktrees", "zcode-bot-kotlin-p6");
+  fs.mkdirSync(W, { recursive: true });
+  git(W, "init", "-q", "-b", "main");
+  await setActiveWorkspace(A);
+  await openTurn(sid, A, T, "worktree gone");
+  const child = `sess_subagent_agent_wt_${T.toString(36)}`;
+  store.spawn(sid, child, T + 5_000);
+  store.checkpoint(child, T + 10_000, "Write", [written(path.join(W, "scripts/beacon.nu"), "# beacon\n")]);
+  await closeTurn(sid, A, T + 60_000);
+  fs.rmSync(path.dirname(W), { recursive: true, force: true }); // wt-done after the merge
+  const d = await buildTurnDiff((await recordOf("worktree gone")).id);
+  assert.deepEqual(d.files.map((f) => f.path), ["zcode-bot-kotlin-p6/scripts/beacon.nu"]);
+  assert.deepEqual(d.turn.repos.map((r) => r.label), ["zcode-bot-kotlin-p6"], "not the Outside git group");
+});
+
+test("a subagent spawned outside the turn window is not the turn's", async () => {
+  await clearTurns();
+  const { store, T, sid } = scene();
+  const A = makeRepo();
+  await setActiveWorkspace(A);
+  await openTurn(sid, A, T, "not your agent");
+  store.spawn(sid, `sess_subagent_agent_before_${T.toString(36)}`, T - 30_000);
+  store.spawn(sid, `sess_subagent_agent_after_${T.toString(36)}`, T + 120_000);
+  store.checkpoint(`sess_subagent_agent_before_${T.toString(36)}`, T + 10_000, "Write", [
+    written(path.join(A, "before.ts"), "b\n"),
+  ]);
+  store.checkpoint(`sess_subagent_agent_after_${T.toString(36)}`, T + 121_000, "Write", [
+    written(path.join(A, "after.ts"), "a\n"),
+  ]);
+  await closeTurn(sid, A, T + 60_000);
+  const d = await buildTurnDiff((await recordOf("not your agent")).id);
+  assert.deepEqual(d.files, [], "only agents SPAWNED in the window belong to the turn");
+});
+
+test("a grandchild of a spawned agent belongs to the same turn", async () => {
+  await clearTurns();
+  const { store, T, sid } = scene();
+  const A = makeRepo();
+  await setActiveWorkspace(A);
+  await openTurn(sid, A, T, "nested agents");
+  const child = `sess_subagent_agent_child_${T.toString(36)}`;
+  const grand = `sess_subagent_agent_grand_${T.toString(36)}`;
+  store.spawn(sid, child, T + 5_000);
+  store.spawn(child, grand, T + 90_000); // spawned after the parent answered
+  store.checkpoint(grand, T + 100_000, "Write", [written(path.join(A, "deep.ts"), "d\n")]);
+  await closeTurn(sid, A, T + 60_000);
+  const d = await buildTurnDiff((await recordOf("nested agents")).id);
+  assert.deepEqual(d.files.map((f) => f.path), [`${path.basename(A)}/deep.ts`]);
+});
+
+test("the live turn grows when a subagent writes — the memo sees the child's rows", async () => {
+  await clearTurns();
+  const { store, T, sid } = scene();
+  const A = makeRepo();
+  await setActiveWorkspace(A);
+  await openTurn(sid, A, T, "live agents");
+  const child = `sess_subagent_agent_live_${T.toString(36)}`;
+  store.spawn(sid, child, T + 5_000);
+  assert.deepEqual((await buildTurnDiff("latest")).files, [], "nothing written yet");
+  store.checkpoint(child, T + 10_000, "Write", [written(path.join(A, "one.ts"), "1\n")]);
+  assert.deepEqual((await buildTurnDiff("latest")).files.map((f) => f.path), [`${path.basename(A)}/one.ts`]);
+  store.checkpoint(child, T + 20_000, "Write", [written(path.join(A, "two.ts"), "2\n")]);
+  assert.deepEqual((await buildTurnDiff("latest")).files.map((f) => path.basename(f.path)), ["one.ts", "two.ts"]);
+});
+
+test("only the turn's own window counts — and a window that grew is re-read, never served stale", async () => {
   await clearTurns();
   const { store, T, sid } = scene();
   const A = makeRepo();

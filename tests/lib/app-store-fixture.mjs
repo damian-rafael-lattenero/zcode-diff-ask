@@ -53,7 +53,10 @@ export function createAppStore(dir) {
   const artifacts = path.join(dir, "artifacts");
   const db = new DatabaseSync(dbPath);
   db.exec(`
-    create table session (id text primary key, title text, directory text);
+    create table session (
+      id text primary key, parent_id text, title text, directory text,
+      time_created integer
+    );
     create table session_entry (
       id text primary key, session_id text not null, type text not null,
       time_created integer not null, data text not null
@@ -84,6 +87,14 @@ export function createAppStore(dir) {
     know(sid, directory = null) {
       db.prepare("insert or ignore into session (id, directory) values (?, ?)").run(sid, directory);
       if (directory) db.prepare("update session set directory = ? where id = ?").run(directory, sid);
+    },
+    // A subagent session the app created DURING a turn: child of `parentSid`,
+    // spawned at `atMs`. The parent link + spawn time are what the turn's
+    // history reads (0.21.0).
+    spawn(parentSid, sid, atMs, directory = null) {
+      db.prepare("insert into session (id, parent_id, directory, time_created) values (?, ?, ?, ?)").run(
+        sid, parentSid, directory, atMs,
+      );
     },
     // A user prompt exactly as the app stores it: the message row + its text
     // part. Returns the message id checkpoints point at.

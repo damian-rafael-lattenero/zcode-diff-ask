@@ -103,6 +103,17 @@ power is `git` + `fs.watch`.
   The FSEvents tap + git capture therefore still runs ONLY for sessions the
   app does not know: commits and dirty files no longer inflate a turn that
   wrote nothing, and `suggest_workspace` follows the turn's written files.
+  **A turn includes its subagents (0.21.0).** A subagent is an AGENT the turn
+  spawned, not a turn of its own: the app links its session to the parent
+  (`session.parent_id`), so the turn's file list also reads the checkpoints of
+  every descendant whose `time_created` falls in the window — recursively, and
+  including the writes that land after the parent answered (background agents
+  keep working by design; the bot-mirror phase 6 wrote 16 files in
+  `.worktrees/zcode-bot-kotlin-p6` that no turn listed, report 06/12). Parent
+  and children merge in write order, so first-before → final-after stays true
+  even when two sessions touch one path. Spawned outside the window → not the
+  turn's; a resumed child keeps its original spawn time (the unit is the
+  agent the turn spawned).
   Known gap: the app's panel also hides generated-UI source files
   (`::visualize` references parsed from the reply) — not ported here.
 - `log://commits`, `diff://commit/<hash>` — commit browser (pages of 10 +

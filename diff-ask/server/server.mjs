@@ -1621,12 +1621,28 @@ async function turnEntries(repos, outside = [], { withContent = true } = {}) {
   return entries;
 }
 
+// Repo root of an app-checkpoint path. repoRootOf needs the tree on disk, but
+// a subagent's worktree is often GONE by the time the history is read (wt-done
+// removes it after the merge) — the path convention itself is then the root:
+// <parent>/.worktrees/<repo>-<slug>, the same label the live worktree had.
+// Without it a vanished worktree's files fell into the "~" (Outside git)
+// group, which told the wrong story about them.
+function turnRepoRoot(abs) {
+  const root = repoRootOf(abs);
+  if (root) return root;
+  const marker = `${path.sep}.worktrees${path.sep}`;
+  const at = String(abs).indexOf(marker);
+  if (at < 0) return null;
+  const rest = String(abs).slice(at + marker.length).split(path.sep)[0];
+  return rest ? String(abs).slice(0, at + marker.length + rest.length) : null;
+}
+
 // Items of an app-backed turn → repo groups in display order: repos by
 // first appearance, files outside any repo LAST under the "~" pseudo-repo.
 function appTurnGroups(items) {
   const groups = new Map(); // label -> { label, path, items[] }
   for (const item of items) {
-    const root = repoRootOf(item.path);
+    const root = turnRepoRoot(item.path);
     const label = root ? path.basename(root) : OUTSIDE_LABEL;
     const group = groups.get(label) ?? { label, path: root ?? os.homedir(), items: [] };
     group.items.push(item);

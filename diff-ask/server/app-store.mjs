@@ -1,8 +1,13 @@
 // app-store.mjs — the EDGE that reads ZCode's own session store (0.10.10).
 //
 // Denotation: "the app's truth for one turn" — the workspace checkpoints the
-// app persisted for a session inside the turn's prompt→stop window, turned
-// into the same items its end-of-turn summary shows.
+// app persisted inside the turn's prompt→stop window, turned into the same
+// items its end-of-turn summary shows, PLUS the checkpoints of the subagents
+// that turn spawned (0.21.0 — descendants by session.parent_id). A subagent
+// is an agent of the turn, not a turn of its own: its writes usually land in
+// its own worktree (.worktrees/<repo>-<slug>), and reading only the parent
+// session's id hid them (report 06/12: the bot-mirror Kotlin work never
+// appeared in the turn that asked for it).
 //
 // Read-only and best-effort (degradation is an honest null, never an error):
 // a missing database, a runtime without node:sqlite, a session the app does
@@ -11,7 +16,7 @@
 // once in turn-files.mjs, and a shape the app moves degrades to null.
 //
 // Layout (the fork's NodeToolArtifactStore + sqlite session store):
-//   ~/.zcode/cli/db/db.sqlite            session(id) · session_entry(session_id, type, time_created, data)
+//   ~/.zcode/cli/db/db.sqlite            session(id, parent_id, time_created) · session_entry(session_id, type, time_created, data)
 //   ~/.zcode/cli/artifacts/<sid>/<toolCallId>-tool-result-<uuid>.json   workspace_file_before_change
 // Test seams: ZCODE_DIFF_ASK_APP_DB and ZCODE_DIFF_ASK_APP_ARTIFACTS.
 
@@ -51,9 +56,38 @@ function artifactName(names, snapshotRef) {
   return id ? names.find((name) => name.includes(id)) ?? null : null;
 }
 
-// Checkpoint rows of the window → parsed artifacts, in write order. A row
-// whose artifact is gone or unreadable is skipped: the turn shows what the
-// app still has.
+// Sessions the turn SPAWNED (0.21.0): the app links a child session to the
+// session that created it (session.parent_id), so one recursive walk yields
+// descendants at any depth (a subagent may spawn its own). The spawn time is
+// the child's time_created; a child spawned inside the turn window belongs to
+// the turn, and so does its whole subtree. ALL of a child's checkpoints
+// belong to that turn — a background agent keeps writing after the parent
+// answered, and that work is still what the prompt achieved. A child resumed
+// by a later turn keeps its original spawn time, so its later writes stay with
+// the turn that spawned it (the unit is the AGENT, which is the honest
+// attribution for a history).
+function spawnedSessions(db, sid, fromMs, toMs) {
+  let rows;
+  try {
+    rows = db
+      .prepare(
+        `with recursive descendants(id, root_created) as (
+           select id, time_created from session where parent_id = ?
+           union all
+           select s.id, d.root_created from session s join descendants d on s.parent_id = d.id
+         )
+         select id, root_created from descendants`,
+      )
+      .all(sid);
+  } catch {
+    return []; // an older store without parent_id: no descendants to read
+  }
+  return [...new Set(rows.filter((r) => r.root_created >= fromMs && r.root_created <= toMs).map((r) => r.id))];
+}
+
+// Checkpoint rows of one session → parsed artifacts with their write stamp.
+// A row whose artifact is gone or unreadable is skipped: the turn shows what
+// the app still has. `ms` lets the caller merge sessions in write order.
 function readCheckpoints(sid, rows) {
   const dir = path.join(artifactsRoot(), sanitizeSegment(sid));
   let names;
@@ -69,14 +103,15 @@ function readCheckpoints(sid, rows) {
     const name = artifactName(names, event.value.snapshotRef);
     if (!name) continue;
     const artifact = parseCheckpointArtifact(fs.readFileSync(path.join(dir, name), "utf8"));
-    if (artifact.tag === "ok") checkpoints.push(artifact.value);
+    if (artifact.tag === "ok") checkpoints.push({ ms: row.time_created, checkpoint: artifact.value });
   }
   return checkpoints;
 }
 
 /**
  * The app's file changes of one turn window (prompt→stop of session `sid`),
- * or null when the app has no truth for it.
+ * or null when the app has no truth for it. The turn's own checkpoints plus
+ * every subagent session it spawned in the window, merged in write order.
  * @param {{sid: string, fromMs: number, toMs: number}} window
  * @returns {Promise<import("./turn-files.mjs").TurnFileChange[] | null>}
  */
@@ -92,19 +127,38 @@ export async function appTurnFiles({ sid, fromMs, toMs }) {
   }
   try {
     if (!db.prepare("select 1 from session where id = ?").get(sid)) return null; // not an app session
-    const rows = db
+    const ownRows = db
       .prepare(
         `select time_created, data from session_entry
          where session_id = ? and type = ? and time_created >= ? and time_created <= ?
          order by time_created`,
       )
       .all(sid, CHECKPOINT_TYPE, fromMs, toMs);
-    // Rows come ordered from a fixed start, so their count and last stamp
-    // identify the whole set: a closed window parses its artifacts once, a
-    // live one only again once it has grown.
-    const key = `${sid}\0${fromMs}\0${rows.length}\0${rows.at(-1)?.time_created ?? 0}`;
+    // A subagent's session is the turn's agent: read its rows WHOLE (its work
+    // can outlive the parent's stop by design). One query per child; the
+    // walk itself is a single recursive lookup.
+    const childRows = spawnedSessions(db, sid, fromMs, toMs).map((childSid) => ({
+      sid: childSid,
+      rows: db
+        .prepare(
+          `select time_created, data from session_entry
+           where session_id = ? and type = ?
+           order by time_created`,
+        )
+        .all(childSid, CHECKPOINT_TYPE),
+    }));
+    // The memo key is every INPUT of the answer: the window's own rows plus
+    // each child's rows (count + last stamp). A live turn grows when the
+    // parent OR a subagent writes.
+    const sig = (rows) => `${rows.length}:${rows.at(-1)?.time_created ?? 0}`;
+    const key = [sid, fromMs, sig(ownRows), ...childRows.map((c) => `${c.sid}:${sig(c.rows)}`)].join("\0");
     if (!memo.has(key)) {
-      memo.set(key, aggregateTurnFiles(readCheckpoints(sid, rows)));
+      // Write order across sessions: first-before → final-after stays the
+      // truth even when parent and child both touched one path.
+      const merged = [...readCheckpoints(sid, ownRows), ...childRows.flatMap((c) => readCheckpoints(c.sid, c.rows))].sort(
+        (a, b) => a.ms - b.ms,
+      );
+      memo.set(key, aggregateTurnFiles(merged.map((p) => p.checkpoint)));
       if (memo.size > MEMO_MAX) memo.delete(memo.keys().next().value);
     }
     return memo.get(key);
