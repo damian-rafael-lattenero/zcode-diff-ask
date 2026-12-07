@@ -29,6 +29,13 @@ exactly that file's before/after, and the content is cached. The general
 health block also asserts the progress bar and the skeleton animation are
 wired.
 
+0.20.0 adds `tests/review-store.test.mjs` + `tests/server-review.test.mjs`
+(a mark is content-addressed: a no-op save keeps it, a content edit clears it,
+an old commit or turn keeps its own snapshot, and a path that escapes the
+workspace is refused) and an e2e section that clicks the header checkbox with
+a real mouse and watches it clear after a disk edit — the reactive refresh
+proves the whole loop, not just the DOM state.
+
 ## Why this shape
 
 - **The pure logic does not know a browser exists.** All the revert algebra

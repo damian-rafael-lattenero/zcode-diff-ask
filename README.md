@@ -66,6 +66,7 @@ In-depth docs:
 | ↑ahead/↓behind chips vs upstream in the working header (the "Unpushed" view was removed in 0.10.0; the info stays) | server (payload working) + panel |
 | Anchored questions ＋ (line, box range, file) | panel + skill |
 | **📋 the full path, one click** (0.18.0): every file header carries a copy button right after the name and directory — the clipboard gets the file's REAL absolute path on this machine (the server ships it per file as `absPath`; `absPathOf` covers old payloads and never guesses `~`), with a ✓ when it landed | `absPathOf` (lib) + `copyText` (panel) + server payload |
+| **✔ Reviewed per file** (0.20.0): a checkbox on every file header (Turns, Work per repository, Commits). A mark means "this exact content was reviewed", content-addressed by SHA-1 — the box clears itself the moment the file changes (an agent edit, a revert, a new turn), while a no-op save does not, and a bounded per-path history keeps older turns' marks theirs. Persisted in `~/.zcode/diff-ask/reviewed.json` | `review-store.mjs` + `review_file` (server) + `renderFileInner` (panel) |
 | Revert per line (right rail), per selection, per file | `revertLines` (lib) |
 | **Surgical brush**: paint chars/words, coexistence by chars, Enter, cumulative brush without popups | `revertFrags` + `surgeryLine`/`restoreOldWords` (lib) |
 | ✏️ live editing (autosave 900ms, ⌘Z, ↩ discard, agent wins) | pierre's Editor + `write_file` |
@@ -123,12 +124,12 @@ Key decisions (summary; the detail with the why in
 
 | Level | What | Count | Time |
 |---|---|---|---|
-| Unit | pure lib.js + MCP server (with real git repos in tmp) | 105 | **~9 s** |
+| Unit | pure lib.js + MCP server (with real git repos in tmp) | 236 | **~20 s** |
 | Integration | lib → `write_file` → `git diff` closes the circuit in a real tmp repo | (inside unit) | — |
-| E2E | real Chromium + CDP, **real mouse and keyboard**, real dist panel + real server, every revert verified with git | 182 checks | **~2 min** (the mega-commit section adds the render of 600 sections) |
+| E2E | real Chromium + CDP, **real mouse and keyboard**, real dist panel + real server, every revert verified with git | 250 checks | **~2 min** (the mega-commit section adds the render of 600 sections) |
 
 ```bash
-npm test          # 105 unit + integration (~9 s)
+npm test          # 236 unit + integration (~20 s)
 npm run test:e2e  # full rig with a real mouse (~2 min)
 ```
 

@@ -157,6 +157,19 @@ Every panel write (reverts, ✏️ editing, discards) goes through here. The
 policy is deliberate: the agent never loses work to a human edit in the
 panel, and the human never loses theirs (it stays in the shelve).
 
+**Reviewed marks (0.20.0)** are server-owned and content-addressed
+(`review-store.mjs`). Every payload file carries `reviewed`, computed by
+comparing the content THAT view shows with the bounded signature set of the
+file's absolute path: `content:<sha1>` for text (a no-op save changes mtime,
+not the mark), `stat:<mtime>:<size>` for binary/too-big files, `missing` for
+deletions (never equal to the empty file). Stored in
+`~/.zcode/diff-ask/reviewed.json`, bounded (5,000 paths × 8 signatures) so
+browsing old turns cannot steal the current mark. A light turn resolves
+content ONLY for paths that already carry a mark — a fresh checklist costs
+zero reads and unreviewed files stay deferred. The panel's click calls
+`review_file(path, reviewed, view, turn|commit)`, which re-resolves the SAME
+view and stores the same signature — one definition, two callers.
+
 ## 4. The panel (`ui/src/main.js`) — the layer map
 
 ```

@@ -1142,8 +1142,9 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
     const e = [...__DA.rendered.values()].find((x) => x.path === ${JSON.stringify(PARSER_PY)});
     return [...e.section.querySelector(".file-head").querySelectorAll("button")].map((b) => b.className.replace("ghost ", ""));
   })()`);
-  check(JSON.stringify(btnOrder) === JSON.stringify(["fcopy", "frev", "fplus", "fedit"]),
-    `toolbar order (4 buttons, no ? and no ↩↩): 📋 · ↩file · ＋ · ✏️ (${JSON.stringify(btnOrder)})`);
+  // 0.20.0: ✔ reviewed sits FIRST (after the chevron), before the copy/path unit.
+  check(JSON.stringify(btnOrder) === JSON.stringify(["freview", "fcopy", "frev", "fplus", "fedit"]),
+    `toolbar order (5 buttons, no ? and no ↩↩): ✔ · 📋 · ↩file · ＋ · ✏️ (${JSON.stringify(btnOrder)})`);
 //   // 📋 copy the full path (0.18.0): the header carries the REAL absolute
 //   // path (data-path = the exact string the click copies) and clicking it
 //   // never collapses the file (the header's toggle ignores buttons).
@@ -2259,6 +2260,82 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
   } finally {
     appStore.close();
     fs.rmSync(X_DIR, { recursive: true, force: true });
+  }
+
+  // ============ Y. 0.20.0: the reviewed checkbox is content-addressed ======
+  // A mark means "this exact content was reviewed": the click persists it
+  // server-side; an agent edit changes the content, so the SAME file must come
+  // back UNCHECKED on the panel's own reactive refresh — no manual clearing.
+  {
+    await evalJs(`document.querySelector('.modebar button[data-mode="working"]')?.click()`);
+    await until(async () => (await evalJs(`__DA.diffData?.mode ?? null`)) === "working", 8000);
+    check((await evalJs(`__DA.diffData?.workspace ?? ""`)) === fs.realpathSync(REPO),
+      "Y: the working view is the fixture repo");
+    const Y_REL = "tests/diffs/parser.py";
+    const yBox = `(() => {
+      const e = __DA.rendered.get(${JSON.stringify(Y_REL)});
+      const b = e?.section.querySelector(".freview");
+      if (!b) return null;
+      b.scrollIntoView({ block: "center" });
+      const r = b.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2, checked: b.getAttribute("aria-checked"), w: r.width, h: r.height };
+    })()`;
+    const y0 = await until(async () => {
+      const b = await evalJs(yBox);
+      return b && b.w > 0 && b.h > 0 && b.checked === "false" ? b : null;
+    }, 10000);
+    check(!!y0, `Y: every file header carries the reviewed checkbox, unchecked (${JSON.stringify(y0)})`);
+    // The paint is OPTIMISTIC (aria-checked flips before the tool call): the
+    // server's answer is the button re-enabling itself — wait for THAT, so the
+    // persistence read below can never race the write.
+    const yChecked = `(() => {
+      const b = __DA.rendered.get(${JSON.stringify(Y_REL)})?.section.querySelector(".freview");
+      return b?.getAttribute("aria-checked") === "true" && !b.disabled;
+    })()`;
+    // A real-mouse click; the header may rebuild under a reactive refresh, so
+    // measure again and retry the gesture (each attempt is a real click).
+    let yMarked = false;
+    for (let i = 0; i < 3 && !yMarked; i++) {
+      const b = await evalJs(yBox);
+      if (!b) break;
+      await click(b.x, b.y);
+      yMarked = !!(await waitForExpr(yChecked, 6000));
+    }
+    check(yMarked, "Y: the real click marks the file reviewed");
+    const yAbs = path.join(fs.realpathSync(REPO), Y_REL);
+    const yStore = await until(async () => {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(path.join(TURN_STATE, "reviewed.json"), "utf8"));
+        return parsed.files?.[yAbs]?.length > 0 ? parsed : null;
+      } catch {
+        return null; // the server writes it on the tool response — bounded wait
+      }
+    }, 5000);
+    check(!!yStore,
+      `Y: the mark is persisted server-side (${JSON.stringify(Object.keys(yStore?.files ?? {}).map((p) => path.basename(p)))})`);
+
+    // The agent edits the cited file: the content changes → the mark no longer
+    // matches. The reactive refresh must UNCHECK it by itself.
+    const yDisk = readDisk(Y_REL);
+    check(yDisk.includes("def render(tokens):"), "Y: the fixture needle is present before the edit");
+    fs.writeFileSync(path.join(REPO, Y_REL), yDisk.replace("def render(tokens):", "def reviewed_edit(tokens):"));
+    const yCleared = `(() => {
+      const b = __DA.rendered.get(${JSON.stringify(Y_REL)})?.section.querySelector(".freview");
+      return b?.getAttribute("aria-checked") === "false";
+    })()`;
+    let yReset = !!(await waitForExpr(yCleared, 10000));
+    if (!yReset) {
+      await evalJs("__DA.refresh(true)"); // documented fallback for a missed fs.watch
+      yReset = !!(await waitForExpr(yCleared, 10000));
+    }
+    check(yReset, "Y: a changed file clears its own reviewed mark (reactive refresh)");
+    await shot("23-reviewed.png");
+
+    // Restore the fixture exactly as section T does.
+    execFileSync("git", ["-C", REPO, "checkout", "--", Y_REL]);
+    execFileSync("node", [path.join(HERE, "apply-fixture-mods.mjs")], { stdio: "ignore" });
+    await evalJs("__DA.refresh(true)");
+    await panelStable();
   }
 
 //   // ============ overall panel health ============

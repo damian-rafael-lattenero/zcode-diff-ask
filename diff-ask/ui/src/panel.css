@@ -115,6 +115,27 @@ button.ghost { background: transparent; }
   color: var(--muted);
   transition: transform 0.15s ease;
 }
+/* ✔ reviewed (0.20.0): one content-addressed checkbox per file, right after
+   the chevron (the scan position of a review list). Drawn here instead of a
+   bare input: UA checkboxes ignore the panel's dark theme. */
+.file-head .freview {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--accent-contrast);
+  background: transparent;
+  cursor: pointer;
+}
+.file-head .freview:hover { border-color: var(--accent); }
+.file-head .freview.on { background: var(--chip-add); border-color: var(--chip-add); }
+.file-head .freview:disabled { opacity: 0.55; cursor: progress; }
+.file-head .freview.failed { border-color: var(--warn); }
 .file.collapsed .chev { transform: rotate(-90deg); }
 .file.collapsed .file-body { display: none; }
 .file.collapsed .file-head { border-bottom: none; }

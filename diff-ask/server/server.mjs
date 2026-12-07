@@ -30,6 +30,7 @@ import zlib from "node:zlib";
 import { foldTurnEvent, reopenWindows, sliceByWindow, TURN_OPEN_MAX_MS, PROMPT_MAX, REPLY_MAX, TURN_LANES_CAP } from "./turn-fold.mjs";
 import { appTurnFiles, appTurnRecords } from "./app-store.mjs";
 import { catBatchShow } from "./git-batch.mjs";
+import { createReviewStore, reviewSigOf } from "./review-store.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.join(HERE, "..");
@@ -318,6 +319,24 @@ export function absPathOf(f, ws = "") {
   if (!rel) return "";
   if (path.isAbsolute(rel)) return rel;
   return ws ? path.join(ws, rel) : "";
+}
+
+// ---- reviewed marks (0.20.0) ---------------------------------------------
+// A file is reviewed when the content its view shows matches one of the
+// signatures stored for its ABSOLUTE path (review-store.mjs). The annotation
+// happens at payload build, so a content change clears the box by itself — the
+// panel never owns the decision. A path with no mark skips the comparison
+// entirely (no hashing, no content read).
+function annotateReviewedFiles(files) {
+  for (const f of files) {
+    const abs = f.absPath || "";
+    if (!abs || !reviewStore.hasAny(abs)) {
+      f.reviewed = false;
+      continue;
+    }
+    f.reviewed = reviewStore.has(abs, reviewSigOf({ after: f.after, status: f.status, gone: f.gone, abs }));
+  }
+  return files;
 }
 
 export async function enrichFiles({ entries, numstat, getBefore, getAfter, buildPatches, cwd, withContent = true }) {
@@ -641,6 +660,9 @@ export async function buildDiff({ includePatches = true, workspace = activeWorks
   });
 
   const pruned = pruneList(files, truncated);
+  const wireFiles = annotateReviewedFiles(
+    pruned.files.map((f) => ({ ...f, absPath: absPathOf(f, ws) })),
+  );
   return {
     workspace: ws,
     branch: meta.branch,
@@ -653,7 +675,7 @@ export async function buildDiff({ includePatches = true, workspace = activeWorks
     dirty: files.length > 0,
     truncated: pruned.truncated,
     fileCount: files.length,
-    files: pruned.files.map((f) => ({ ...f, absPath: absPathOf(f, ws) })),
+    files: wireFiles,
     generatedAt: new Date().toISOString(),
   };
 }
@@ -693,6 +715,9 @@ export async function cachedWorkspaceDiff() {
 // with the prompt + the agent's reply summary.
 // Overridable (tests point at a tmp): ZCODE_DIFF_ASK_STATE=/tmp/x
 const DA_STATE_DIR = process.env.ZCODE_DIFF_ASK_STATE || path.join(os.homedir(), ".zcode", "diff-ask");
+// Reviewed marks (0.20.0): content-addressed per absolute path, persisted next
+// to the turns so a checklist survives panel reloads and ZCode restarts.
+const reviewStore = createReviewStore(path.join(DA_STATE_DIR, "reviewed.json"));
 const TURN_INBOX = path.join(DA_STATE_DIR, "turn-events.jsonl");
 const TURNS2_DIR = path.join(DA_STATE_DIR, "turns2");
 const TURN_GUARD_MS = 2000; // guard band around a turn's prompt→stop window
@@ -1800,6 +1825,9 @@ async function buildTurnBundle(id, { workspace = activeWorkspace, resolveFocus =
       ? await appTurnEntries(source.items, { withContent })
       : { entries: await turnEntries(source.repos, source.outside, { withContent }), repos: null };
   const pruned = pruneList(entries, false);
+  // Reviewed flags ride the headers (0.20.0). Light payloads resolve content
+  // ONLY for paths that already carry a mark, so laziness is preserved.
+  await annotateReviewedTurnEntries(pruned.files);
   // The light read hands the panel the headers and keeps the entries HERE:
   // the per-file read (`buildTurnFile`) picks the content out of this cache.
   if (!withContent) rememberTurnEntries(turnCacheKey(id, scopeSid, workspace), entries);
@@ -1895,6 +1923,50 @@ function rememberTurnEntries(key, entries) {
   while (turnEntryCache.size > TURN_ENTRY_MAX) turnEntryCache.delete(turnEntryCache.keys().next().value);
 }
 
+// The one content resolution shared by the per-file read and the review
+// annotation: app checkpoints answer from their own before/after, capture
+// entries from the work tree/git.
+async function turnEntryContent(entry) {
+  if (entry._src?.app) {
+    const item = entry._src.item;
+    return {
+      path: entry.path,
+      before: item.before ?? null,
+      after: item.after ?? null,
+      ...(item.after === undefined ? { binary: true } : {}),
+    };
+  }
+  if (entry.gone) return { path: entry.path, before: null, after: null, gone: true };
+  const readers = turnReaders();
+  const before = entry.status === "A" || entry.status === "?" ? null : await readers.getBefore(entry);
+  const after = entry.status === "D" ? null : await readers.getAfter(entry);
+  return {
+    path: entry.path,
+    before,
+    after,
+    ...(before === null && after === null ? { binary: true } : {}),
+  };
+}
+
+// Reviewed flags for a turn view. A LIGHT payload carries no content, so the
+// content is resolved ONLY for paths that already have a reviewed mark: a
+// fresh checklist pays zero reads, and an unreviewed file stays deferred.
+async function annotateReviewedTurnEntries(entries) {
+  await mapPool(entries, ENRICH_CONCURRENCY, async (entry) => {
+    const abs = entry._src?.abs ?? "";
+    if (!abs || !reviewStore.hasAny(abs)) {
+      entry.reviewed = false;
+      return;
+    }
+    const c = await turnEntryContent(entry);
+    entry.reviewed = reviewStore.has(
+      abs,
+      reviewSigOf({ after: c.after, status: entry.status, gone: entry.gone ?? c.gone, abs }),
+    );
+  });
+  return entries;
+}
+
 /**
  * One file's content of a turn, on demand (the light payload's other half).
  * App-backed turns answer from the app's own before/after; capture turns run
@@ -1912,28 +1984,7 @@ export async function buildTurnFile(id, filePath, { workspace = activeWorkspace,
   const entry = bundle?.entries.find((e) => e.path === filePath);
   if (!entry) return { error: "unknown_file", path: filePath, content: true, message: `The turn does not have the file "${filePath}".` };
   if (entry._content) return entry._content;
-  let content;
-  if (entry._src?.app) {
-    const item = entry._src.item;
-    content = {
-      path: entry.path,
-      before: item.before ?? null,
-      after: item.after ?? null,
-      ...(item.after === undefined ? { binary: true } : {}),
-    };
-  } else if (entry.gone) {
-    content = { path: entry.path, before: null, after: null, gone: true };
-  } else {
-    const readers = turnReaders();
-    const before = entry.status === "A" || entry.status === "?" ? null : await readers.getBefore(entry);
-    const after = entry.status === "D" ? null : await readers.getAfter(entry);
-    content = {
-      path: entry.path,
-      before,
-      after,
-      ...(before === null && after === null ? { binary: true } : {}),
-    };
-  }
+  const content = await turnEntryContent(entry);
   content.content = true; // marks a per-file payload (never a view)
   entry._content = content;
   return content;
@@ -2235,9 +2286,66 @@ export async function buildCommitDiff(ref, { workspace = activeWorkspace } = {})
     dirty: false,
     truncated: pruned.truncated,
     fileCount: files.length,
-    files: pruned.files.map((f) => ({ ...f, absPath: absPathOf(f, ws) })),
+    files: annotateReviewedFiles(
+      pruned.files.map((f) => ({ ...f, absPath: absPathOf(f, ws) })),
+    ),
     generatedAt: new Date().toISOString(),
   };
+}
+
+// ---- the reviewed checkbox's server edge (0.20.0) ------------------------
+// The panel sends the file it is showing (`path`, the payload key) plus the
+// view. The VIEW's own content is hashed — never an arbitrary disk path — so a
+// mark made on an old turn keeps that turn's identity and a mark made on the
+// working tree keeps the working content. The payload annotation calls the
+// same reviewSigOf, so the checkbox and the stored state cannot disagree.
+async function reviewTarget({ path: rel, view, turn, commit, workspace, sid }) {
+  const key = String(rel ?? "");
+  if (!key) return { error: "invalid_path", message: "No file path." };
+  if (view === "turn") {
+    const id = turn || "latest";
+    // Resolve FRESH: a live turn must answer for the content the panel shows,
+    // never for a per-file cache older than the last write.
+    const bundle = await buildTurnBundle(id, { workspace, sid, withContent: false, resolveFocus: false });
+    if (bundle.payload?.error) return { error: bundle.payload.error, message: bundle.payload.message };
+    const entry = bundle.entries.find((e) => e.path === key);
+    if (!entry) return { error: "unknown_file", message: `The turn does not have the file "${key}".` };
+    const abs = entry._src?.abs ?? "";
+    if (!abs) return { error: "no_abs_path", message: "This file has no absolute path; review it from the working tree." };
+    const c = await turnEntryContent(entry);
+    return { abs, sig: reviewSigOf({ after: c.after, status: entry.status, gone: entry.gone ?? c.gone, abs }) };
+  }
+  if (view === "commit") {
+    const payload = await buildCommitDiff(String(commit ?? ""), { workspace });
+    if (payload.error) return { error: payload.error, message: payload.message };
+    const f = payload.files.find((x) => x.path === key);
+    if (!f) return { error: "unknown_file", message: `The commit does not have the file "${key}".` };
+    const abs = f.absPath || absPathOf(f, workspace);
+    return { abs, sig: reviewSigOf({ after: f.after, status: f.status, abs }) };
+  }
+  // working: the key is workspace-relative; the content is the work tree's.
+  const root = path.resolve(workspace);
+  const abs = path.resolve(root, key);
+  if (abs !== root && !abs.startsWith(root + path.sep))
+    return { error: "invalid_path", message: `"${key}" escapes the workspace.` };
+  const after = readWorkFile(key, root);
+  return { abs, sig: reviewSigOf({ after, abs }) };
+}
+
+/**
+ * Mark/unmark ONE file as reviewed in a view. Exported for the unit tests;
+ * the panel reaches it through the `review_file` tool.
+ * @returns {Promise<{ok?: true, reviewed?: boolean, absPath?: string, error?: string, message?: string}>}
+ */
+export async function reviewFile({ path: rel, reviewed, view = "working", turn = "latest", commit = "", workspace = activeWorkspace, sid } = {}) {
+  const target = await reviewTarget({ path: rel, view, commit, turn, workspace, sid });
+  if (target.error) return target;
+  if (reviewed) reviewStore.mark(target.abs, target.sig);
+  else reviewStore.unmark(target.abs, target.sig);
+  // The working payload is cached whole: the next read must carry the new
+  // flag, or a reopened panel would paint the pre-click checklist.
+  diffCache = { key: null, payload: null };
+  return { ok: true, reviewed: Boolean(reviewed), absPath: target.abs, path: rel };
 }
 
 // ------------------------------------------------------- reactive watch
@@ -2485,6 +2593,25 @@ const TOOLS = [
     },
   },
   {
+    name: "review_file",
+    description:
+      "Mark or unmark ONE file as REVIEWED in the Diff Ask panel. The mark is content-addressed: it shows while the view still shows the content that was reviewed, so a changed file renders unchecked by itself. The panel calls this; the model does not need it. `view` selects where the file is shown: working (the repo tab), turn (turn id or 'latest'), commit (commit hash).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: {
+          type: "string",
+          description: "The file's path AS THE PAYLOAD SHOWS IT (working: workspace-relative; turn/commit: the entry key).",
+        },
+        reviewed: { type: "boolean", description: "true = mark as reviewed, false = unmark." },
+        view: { type: "string", enum: ["working", "turn", "commit"], default: "working" },
+        turn: { type: "string", description: "Turn id, or 'latest' for the open/last turn (view=turn)." },
+        commit: { type: "string", description: "Commit hash/ref (view=commit)." },
+      },
+      required: ["path", "reviewed", "view"],
+    },
+  },
+  {
     name: "clear_turns",
     description: "Delete ALL recorded turns (the panel's 'Delete all').",
     inputSchema: { type: "object", properties: {} },
@@ -2714,6 +2841,24 @@ async function handleRequest(msg) {
           return {
             structuredContent: data,
             content: [{ type: "text", text: data.ok ? "Guardado." : data.message }],
+          };
+        }
+        case "review_file": {
+          data = await reviewFile({
+            path: params.arguments?.path,
+            reviewed: Boolean(params.arguments?.reviewed),
+            view: String(params.arguments?.view ?? "working"),
+            turn: String(params.arguments?.turn ?? "latest"),
+            commit: String(params.arguments?.commit ?? ""),
+          });
+          return {
+            structuredContent: data,
+            content: [
+              {
+                type: "text",
+                text: data.ok ? (data.reviewed ? "Reviewed." : "Unreviewed.") : data.message,
+              },
+            ],
           };
         }
         case "clear_turns": {

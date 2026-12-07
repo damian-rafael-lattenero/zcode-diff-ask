@@ -3515,7 +3515,7 @@ function renderFileInner(f) {  const section = document.createElement("section")
   const langId = langIdOf(f);
   const ext = extOf(f.path);
   const badge = styleForLang(langId, ext);
-  head.innerHTML = `<span class="chev">▾</span><span class="chip s-${status === "?" ? "A" : status}"></span>
+  head.innerHTML = `<span class="chev">▾</span><button class="ghost freview" role="checkbox" aria-checked="false" title="Mark this file as reviewed"></button><span class="chip s-${status === "?" ? "A" : status}"></span>
     <span class="lang-chip"></span>
     <span class="path"><span class="fname"></span><span class="fdir"></span><button class="ghost fcopy" title="Copy the full path" hidden></button></span>
     <span class="counts"></span>
@@ -3569,6 +3569,46 @@ function renderFileInner(f) {  const section = document.createElement("section")
       }, 1200);
     });
   }
+  // ✔ reviewed (0.20.0): server-owned and content-addressed. Checked = the
+  // content this view shows matches a reviewed signature; a file that changes
+  // arrives unchecked on the next payload by itself. The click is optimistic,
+  // but the server's answer is the truth (an edit between render and click can
+  // legitimately flip it back).
+  const reviewBtn = head.querySelector(".freview");
+  const paintReview = () => {
+    const on = Boolean(f.reviewed);
+    reviewBtn.classList.toggle("on", on);
+    reviewBtn.setAttribute("aria-checked", String(on));
+    reviewBtn.title = on ? "Reviewed — click to unmark" : "Mark this file as reviewed";
+    reviewBtn.innerHTML = on ? CHECK_ICON : "";
+  };
+  paintReview();
+  reviewBtn.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    if (reviewBtn.disabled) return;
+    const next = !reviewBtn.classList.contains("on");
+    f.reviewed = next;
+    paintReview();
+    reviewBtn.disabled = true;
+    try {
+      const view = mode === "turns" ? "turn" : mode === "commits" ? "commit" : "working";
+      const args = { path: f.path, reviewed: next, view };
+      if (view === "turn") args.turn = diffData?.turn?.id ?? turnSel ?? "latest";
+      if (view === "commit") args.commit = diffData?.commit?.hash ?? commitSel ?? "";
+      const res = await callTool("review_file", args);
+      const data = res?.structuredContent;
+      if (data?.error) throw new Error(data.message ?? data.error);
+      f.reviewed = Boolean(data.reviewed);
+    } catch (err) {
+      f.reviewed = !next; // honest: the server did not take the mark
+      reviewBtn.title = `Could not save the reviewed mark: ${err?.message ?? err}`;
+      reviewBtn.classList.add("failed");
+      setTimeout(() => reviewBtn.classList.remove("failed"), 1200);
+    } finally {
+      reviewBtn.disabled = false;
+      paintReview();
+    }
+  });
   const entry = {
     section, body: null, fd: null, path: f.path, patch: f.patch ?? "", fileData: f,
     beforeLines: typeof f.before === "string" ? f.before.split("\n") : null,
@@ -3968,6 +4008,10 @@ function renderAll() {
           (prev.fileData.deleted ?? null) === (f.deleted ?? null) &&
           (prev.fileData.note ?? "") === (f.note ?? "") &&
           (prev.fileData.repoLabel ?? "") === (f.repoLabel ?? "") &&
+          // A review flag that flipped (agent edit on a deferred file, where the
+          // content is not in the payload) must rebuild the header, or the old
+          // checkbox would outlive the truth (0.20.0).
+          (prev.fileData.reviewed ?? false) === (f.reviewed ?? false) &&
           sameContent,
       ),
     );
