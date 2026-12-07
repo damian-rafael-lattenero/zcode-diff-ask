@@ -136,6 +136,41 @@ button.ghost { background: transparent; }
 .file-head .freview.on { background: var(--chip-add); border-color: var(--chip-add); }
 .file-head .freview:disabled { opacity: 0.55; cursor: progress; }
 .file-head .freview.failed { border-color: var(--warn); }
+/* Δ since review (0.22.0): the header chip + the delta block above the main
+   diff. Amber is the panel's "attention" color; the delta keeps its own
+   red/green inside the block, so the main diff's colors keep one meaning. */
+.file-head .fstale {
+  flex: none;
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--warn);
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  padding: 0 5px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.file-head .fstale[hidden] { display: none; }
+.since-review {
+  margin: 8px 10px 0;
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--border));
+  border-left: 3px solid var(--warn);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--warn) 5%, var(--card));
+  overflow: hidden;
+}
+.since-review .sr-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 5px 10px;
+  font-size: 11px;
+  color: var(--warn);
+  border-bottom: 1px solid color-mix(in srgb, var(--warn) 25%, var(--border));
+}
+.since-review .sr-title { font-weight: 700; }
+.since-review .sr-hint { color: var(--muted); }
+.file.collapsed .since-review { display: none; }
 .file.collapsed .chev { transform: rotate(-90deg); }
 .file.collapsed .file-body { display: none; }
 .file.collapsed .file-head { border-bottom: none; }

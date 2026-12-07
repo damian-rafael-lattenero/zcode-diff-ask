@@ -181,6 +181,20 @@ zero reads and unreviewed files stay deferred. The panel's click calls
 `review_file(path, reviewed, view, turn|commit)`, which re-resolves the SAME
 view and stores the same signature — one definition, two callers.
 
+**What changed since you reviewed (0.22.0)** rides the same store. The mark
+also keeps the reviewed TEXT — the latest review only, in
+`~/.zcode/diff-ask/reviewed-snapshots/` (one snapshot per path, ≤200 KB,
+256 MB total, oldest evicted first; the mark never depends on it). The payload
+adds `reviewStale` when a baseline exists and the current content matches none
+of the reviewed signatures. The panel then shows an amber header chip and,
+above the main diff, a mini-diff of reviewed→current built by
+`hydrateSinceReview` from `diff://review?abs=` — in its OWN
+`<diffs-container>` outside `.file-body`, because the panel's layers (anchors,
+brush, editor) assume one container inside the body. The main diff is vs
+HEAD; the delta is a second baseline, so it gets its own block, its own
+red/green and no overlay. Re-reviewing moves the baseline to the current text
+(the block disappears); unmarking forgets it.
+
 ## 4. The panel (`ui/src/main.js`) — the layer map
 
 ```

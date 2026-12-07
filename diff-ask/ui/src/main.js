@@ -3175,6 +3175,7 @@ function clearRenderedExcept(keep) {
   for (const entry of rendered.values()) {
     if (keep.has(entry)) continue;
     endEdit(entry, "complete");
+    dropSinceReview(entry);
     try { entry.fd?.cleanUp(); } catch { /* already gone */ }
     entry.structureObserver?.disconnect();
     entry.section.remove();
@@ -3515,7 +3516,7 @@ function renderFileInner(f) {  const section = document.createElement("section")
   const langId = langIdOf(f);
   const ext = extOf(f.path);
   const badge = styleForLang(langId, ext);
-  head.innerHTML = `<span class="chev">▾</span><button class="ghost freview" role="checkbox" aria-checked="false" title="Mark this file as reviewed"></button><span class="chip s-${status === "?" ? "A" : status}"></span>
+  head.innerHTML = `<span class="chev">▾</span><button class="ghost freview" role="checkbox" aria-checked="false" title="Mark this file as reviewed"></button><span class="fstale" hidden title="This file changed since you reviewed it — click to see only the difference">Δ since review</span><span class="chip s-${status === "?" ? "A" : status}"></span>
     <span class="lang-chip"></span>
     <span class="path"><span class="fname"></span><span class="fdir"></span><button class="ghost fcopy" title="Copy the full path" hidden></button></span>
     <span class="counts"></span>
@@ -3575,19 +3576,28 @@ function renderFileInner(f) {  const section = document.createElement("section")
   // but the server's answer is the truth (an edit between render and click can
   // legitimately flip it back).
   const reviewBtn = head.querySelector(".freview");
+  const staleChip = head.querySelector(".fstale");
+  // The chip is only honest when the panel can actually render the delta: text
+  // content present, or a deferred file whose content will land on expand.
+  const paintStale = () => {
+    staleChip.hidden = !(f.reviewStale && (f.deferred || typeof f.after === "string"));
+  };
   const paintReview = () => {
     const on = Boolean(f.reviewed);
     reviewBtn.classList.toggle("on", on);
     reviewBtn.setAttribute("aria-checked", String(on));
     reviewBtn.title = on ? "Reviewed — click to unmark" : "Mark this file as reviewed";
     reviewBtn.innerHTML = on ? CHECK_ICON : "";
+    paintStale();
   };
   paintReview();
   reviewBtn.addEventListener("click", async (e) => {
     e.stopPropagation();
     if (reviewBtn.disabled) return;
     const next = !reviewBtn.classList.contains("on");
+    const prevStale = Boolean(f.reviewStale);
     f.reviewed = next;
+    if (next) f.reviewStale = false; // a new review starts from the current text
     paintReview();
     reviewBtn.disabled = true;
     try {
@@ -3599,8 +3609,12 @@ function renderFileInner(f) {  const section = document.createElement("section")
       const data = res?.structuredContent;
       if (data?.error) throw new Error(data.message ?? data.error);
       f.reviewed = Boolean(data.reviewed);
+      f.reviewStale = false; // both mark and unmark clear the baseline
+      reviewTexts.delete(f.absPath); // a new baseline: never serve the old text
+      dropSinceReview(entry); // the delta block belongs to the old baseline
     } catch (err) {
       f.reviewed = !next; // honest: the server did not take the mark
+      f.reviewStale = prevStale;
       reviewBtn.title = `Could not save the reviewed mark: ${err?.message ?? err}`;
       reviewBtn.classList.add("failed");
       setTimeout(() => reviewBtn.classList.remove("failed"), 1200);
@@ -3641,6 +3655,17 @@ function renderFileInner(f) {  const section = document.createElement("section")
   entry.body = body;
 
   rendered.set(f.path, entry);
+  // Δ since review (0.22.0): the chip jumps to the delta block (expanding the
+  // file first when needed). The block itself hydrates with the diff.
+  staleChip.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (staleChip.hidden) return;
+    section.classList.remove("collapsed");
+    collapsedPaths.delete(f.path);
+    hydrateFileDiff(entry);
+    scheduleAnchors();
+    head.scrollIntoView({ block: "center" });
+  });
   // ✏️ live edit (working-tree views with full content only). TOGGLE: enter
   // edit mode; when already editing THIS file, save (final autosave,
   // IntelliJ style) and leave.
@@ -3717,6 +3742,79 @@ function renderFileInner(f) {  const section = document.createElement("section")
 
 // Construct the pierre FileDiff for one entry, on demand (expand, focus,
 // edit). Synchronous on purpose: deterministic for the e2e rig.
+// ---- Δ since review (0.22.0) ---------------------------------------------
+// The reviewed snapshot TEXT (server, per abs path) diffed against the content
+// this view shows. It lives in its own <diffs-container> ABOVE `.file-body`:
+// the panel's layers (anchors, brush, editor) assume ONE diffs-container
+// inside the body, so the delta stays outside it. Read-only, no overlays;
+// collapsing destroys it like the main diff.
+const reviewTexts = new Map(); // abs → reviewed text (panel-life cache)
+
+function dropSinceReview(entry) {
+  if (entry.reviewFd) {
+    try { entry.reviewFd.cleanUp(); } catch { /* already gone */ }
+  }
+  entry.reviewFd = null;
+  entry.reviewBox?.remove();
+  entry.reviewBox = null;
+}
+
+async function hydrateSinceReview(entry) {
+  const f = entry.fileData;
+  if (!f?.reviewStale || entry.reviewFd || !entry.section || !entry.body) return;
+  if (typeof f.after !== "string" || !f.absPath) return;
+  let text = reviewTexts.get(f.absPath);
+  if (text === undefined) {
+    if (entry.reviewTextLoading) return;
+    entry.reviewTextLoading = true;
+    try {
+      const res = await withTimeout(
+        app.readServerResource({ uri: `diff://review?abs=${encodeURIComponent(f.absPath)}` }),
+        "review",
+        10_000,
+        { quiet: true },
+      );
+      const data = JSON.parse(res?.contents?.[0]?.text ?? "{}");
+      if (data?.error || typeof data.text !== "string") return;
+      text = data.text;
+      reviewTexts.set(f.absPath, text);
+    } catch {
+      return; // no baseline (evicted, too big): no block, never a lie
+    } finally {
+      entry.reviewTextLoading = false;
+    }
+  }
+  if (text == null || text === f.after || entry.reviewFd) return;
+  const box = document.createElement("div");
+  box.className = "since-review";
+  const boxHead = document.createElement("div");
+  boxHead.className = "sr-head";
+  boxHead.innerHTML = `<span class="sr-title">Since you reviewed</span><span class="sr-hint">reviewed → current</span>`;
+  box.appendChild(boxHead);
+  const host = document.createElement("diffs-container");
+  box.appendChild(host);
+  entry.section.insertBefore(box, entry.body);
+  const fd = new FileDiff({
+    themeType: theme,
+    diffStyle: "unified",
+    lineHoverHighlight: "disabled",
+    hunkSeparators: "line-info",
+    collapsedContextThreshold: 4,
+  });
+  entry.reviewFd = fd;
+  entry.reviewBox = box;
+  const lang = (() => {
+    const l = langIdOf(f);
+    return l && isColorable(l) ? l : undefined;
+  })();
+  fd.render({
+    fileContainer: host,
+    oldFile: { name: `${f.path} (reviewed)`, contents: text, lang },
+    newFile: { name: f.path, contents: f.after, lang },
+  });
+  fd.setThemeType(theme);
+}
+
 function hydrateFileDiff(entry) {
   if (entry.fd || entry.noDiff || !entry.body) return;
   // Light payload: the content is not here yet — the fetch paints the
@@ -3725,6 +3823,8 @@ function hydrateFileDiff(entry) {
     loadFileContent(entry);
     return;
   }
+  // The NORMAL diff no longer empties the body: the delta block is separate.
+  void hydrateSinceReview(entry);
   const f = entry.fileData;
   const fd = new FileDiff({
     themeType: theme,
@@ -3816,6 +3916,7 @@ function hydrateFileDiff(entry) {
 // (a long browsing session used to accumulate hundreds of live shadow-DOM
 // diffs). Content stays in fileData — re-expanding re-diffs one file.
 function dehydrateFileDiff(entry) {
+  dropSinceReview(entry); // the delta goes with the file's diff
   if (!entry.fd) return;
   try { entry.fd.cleanUp(); } catch { /* already gone */ }
   entry.structureObserver?.disconnect();
@@ -4012,6 +4113,9 @@ function renderAll() {
           // content is not in the payload) must rebuild the header, or the old
           // checkbox would outlive the truth (0.20.0).
           (prev.fileData.reviewed ?? false) === (f.reviewed ?? false) &&
+          // A stale flag that flipped must rebuild (the delta block lives in
+          // the section, not in fileData) — same blind spot as `reviewed`.
+          (prev.fileData.reviewStale ?? false) === (f.reviewStale ?? false) &&
           sameContent,
       ),
     );
@@ -4988,6 +5092,7 @@ function applyTheme(ctx) {
   applyDocumentTheme(theme);
   for (const entry of rendered.values()) {
     try { entry.fd?.setThemeType(theme); entry.fd?.rerender(); } catch { /* stale */ }
+    try { entry.reviewFd?.setThemeType(theme); entry.reviewFd?.rerender(); } catch { /* stale */ }
   }
 }
 

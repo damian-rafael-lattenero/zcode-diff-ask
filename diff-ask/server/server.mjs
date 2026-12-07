@@ -332,9 +332,13 @@ function annotateReviewedFiles(files) {
     const abs = f.absPath || "";
     if (!abs || !reviewStore.hasAny(abs)) {
       f.reviewed = false;
+      f.reviewStale = false;
       continue;
     }
     f.reviewed = reviewStore.has(abs, reviewSigOf({ after: f.after, status: f.status, gone: f.gone, abs }));
+    // Stale (0.22.0): reviewed before, the CURRENT content is not one of the
+    // reviewed ones, and a baseline text survived → the panel shows the delta.
+    f.reviewStale = !f.reviewed && reviewStore.snapshot(abs) !== null;
   }
   return files;
 }
@@ -1972,6 +1976,7 @@ async function annotateReviewedTurnEntries(entries) {
     const abs = entry._src?.abs ?? "";
     if (!abs || !reviewStore.hasAny(abs)) {
       entry.reviewed = false;
+      entry.reviewStale = false;
       return;
     }
     const c = await turnEntryContent(entry);
@@ -1979,6 +1984,7 @@ async function annotateReviewedTurnEntries(entries) {
       abs,
       reviewSigOf({ after: c.after, status: entry.status, gone: entry.gone ?? c.gone, abs }),
     );
+    entry.reviewStale = !entry.reviewed && reviewStore.snapshot(abs) !== null;
   });
   return entries;
 }
@@ -2329,7 +2335,13 @@ async function reviewTarget({ path: rel, view, turn, commit, workspace, sid }) {
     const abs = entry._src?.abs ?? "";
     if (!abs) return { error: "no_abs_path", message: "This file has no absolute path; review it from the working tree." };
     const c = await turnEntryContent(entry);
-    return { abs, sig: reviewSigOf({ after: c.after, status: entry.status, gone: entry.gone ?? c.gone, abs }) };
+    return {
+      abs,
+      sig: reviewSigOf({ after: c.after, status: entry.status, gone: entry.gone ?? c.gone, abs }),
+      // The reviewed TEXT becomes the since-review baseline (0.22.0); binary
+      // or unavailable content has no baseline.
+      content: typeof c.after === "string" ? c.after : null,
+    };
   }
   if (view === "commit") {
     const payload = await buildCommitDiff(String(commit ?? ""), { workspace });
@@ -2337,7 +2349,11 @@ async function reviewTarget({ path: rel, view, turn, commit, workspace, sid }) {
     const f = payload.files.find((x) => x.path === key);
     if (!f) return { error: "unknown_file", message: `The commit does not have the file "${key}".` };
     const abs = f.absPath || absPathOf(f, workspace);
-    return { abs, sig: reviewSigOf({ after: f.after, status: f.status, abs }) };
+    return {
+      abs,
+      sig: reviewSigOf({ after: f.after, status: f.status, abs }),
+      content: typeof f.after === "string" ? f.after : null,
+    };
   }
   // working: the key is workspace-relative; the content is the work tree's.
   const root = path.resolve(workspace);
@@ -2345,7 +2361,11 @@ async function reviewTarget({ path: rel, view, turn, commit, workspace, sid }) {
   if (abs !== root && !abs.startsWith(root + path.sep))
     return { error: "invalid_path", message: `"${key}" escapes the workspace.` };
   const after = readWorkFile(key, root);
-  return { abs, sig: reviewSigOf({ after, abs }) };
+  return {
+    abs,
+    sig: reviewSigOf({ after, abs }),
+    content: typeof after === "string" ? after : null,
+  };
 }
 
 /**
@@ -2356,12 +2376,19 @@ async function reviewTarget({ path: rel, view, turn, commit, workspace, sid }) {
 export async function reviewFile({ path: rel, reviewed, view = "working", turn = "latest", commit = "", workspace = activeWorkspace, sid } = {}) {
   const target = await reviewTarget({ path: rel, view, commit, turn, workspace, sid });
   if (target.error) return target;
-  if (reviewed) reviewStore.mark(target.abs, target.sig);
+  // The reviewed text rides the mark: it is the delta baseline the panel
+  // diffs against the current content when the file changes (0.22.0).
+  if (reviewed) reviewStore.mark(target.abs, target.sig, target.content);
   else reviewStore.unmark(target.abs, target.sig);
   // The working payload is cached whole: the next read must carry the new
   // flag, or a reopened panel would paint the pre-click checklist.
   diffCache = { key: null, payload: null };
   return { ok: true, reviewed: Boolean(reviewed), absPath: target.abs, path: rel };
+}
+
+/** The reviewed baseline text for `abs` (the panel's diff://review read; exported for tests). */
+export function readReviewedSnapshot(abs) {
+  return reviewStore.readSnapshot(abs);
 }
 
 // ------------------------------------------------------- reactive watch
@@ -2754,6 +2781,16 @@ function uriDiffData(uri) {
       return processInbox().then(() =>
         buildTurnFile(id || "latest", filePath, sid ? { sid } : {}),
       );
+    }
+    if (u.host === "review") {
+      // The reviewed baseline for "what changed since you reviewed" (0.22.0):
+      // the stored TEXT of the latest review. Only reviewed paths have one;
+      // the abs path is a KEY into the store, never a disk read on its own.
+      const abs = u.searchParams.get("abs") ?? "";
+      const text = readReviewedSnapshot(abs);
+      return text == null
+        ? { error: "no_snapshot", message: "No reviewed snapshot for this file.", content: true }
+        : { abs, text, content: true };
     }
     if (u.host === "commit") {
       const ref = decodeURIComponent(u.pathname.replace(/^\/+/, ""));

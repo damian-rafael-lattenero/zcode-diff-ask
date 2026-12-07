@@ -23,6 +23,7 @@ const {
   buildTurnDiff,
   listTurns,
   processInbox,
+  readReviewedSnapshot,
   reviewFile,
   setActiveWorkspace,
 } = server;
@@ -60,25 +61,36 @@ test("working view: the work-tree content is the identity — a change clears th
 
   p = await buildDiff({ workspace: root });
   assert.equal(fileOf(p, "src/a.kt").reviewed, true, "the marked content is reviewed");
+  assert.equal(fileOf(p, "src/a.kt").reviewStale, false, "nothing to diff since review yet");
   assert.equal(fileOf(p, "src/b.kt").reviewed, false, "other files stay unchecked");
+  const abs = path.join(root, "src/a.kt");
+  assert.equal(readReviewedSnapshot(abs), "val a = 2\n", "the reviewed TEXT is stored as the baseline");
 
   // SAME bytes (a no-op save): mtime moves, content does not → still reviewed.
   fs.writeFileSync(path.join(root, "src/a.kt"), "val a = 2\n");
   p = await buildDiff({ workspace: root });
   assert.equal(fileOf(p, "src/a.kt").reviewed, true, "content is the identity, not mtime");
 
-  // Real edit → the box clears by itself.
+  // Real edit → the box clears by itself, and the OLD reviewed text survives
+  // as the since-review baseline.
   fs.writeFileSync(path.join(root, "src/a.kt"), "val a = 3\n");
   p = await buildDiff({ workspace: root });
   assert.equal(fileOf(p, "src/a.kt").reviewed, false, "a changed file renders unchecked");
+  assert.equal(fileOf(p, "src/a.kt").reviewStale, true, "the change is against a reviewed baseline");
+  assert.equal(readReviewedSnapshot(abs), "val a = 2\n", "the baseline is the text that was reviewed");
 
-  // Review the new content, then unmark it — only that signature goes.
+  // Review the new content: the baseline moves to it, the stale flag clears.
   await reviewFile({ path: "src/a.kt", reviewed: true, view: "working", workspace: root });
   p = await buildDiff({ workspace: root });
   assert.equal(fileOf(p, "src/a.kt").reviewed, true);
+  assert.equal(fileOf(p, "src/a.kt").reviewStale, false);
+  assert.equal(readReviewedSnapshot(abs), "val a = 3\n");
+  // Unmark: the mark AND the baseline go (explicit "forget this review").
   await reviewFile({ path: "src/a.kt", reviewed: false, view: "working", workspace: root });
   p = await buildDiff({ workspace: root });
   assert.equal(fileOf(p, "src/a.kt").reviewed, false);
+  assert.equal(fileOf(p, "src/a.kt").reviewStale, false);
+  assert.equal(readReviewedSnapshot(abs), null);
 
   const evil = await reviewFile({ path: "../../etc/passwd", reviewed: true, view: "working", workspace: root });
   assert.equal(evil.error, "invalid_path", "the tool never reads outside the workspace");
@@ -102,11 +114,13 @@ test("commit view: a mark follows the blob — an old commit keeps its reviewed 
   assert.equal(ok.ok, true);
   assert.equal(fileOf(await buildCommitDiff(c1, { workspace: root })).reviewed, true, "the reviewed snapshot is checked");
   assert.equal(fileOf(await buildCommitDiff(c2, { workspace: root })).reviewed, false, "different content, different mark");
+  assert.equal(readReviewedSnapshot(path.join(root, "f.txt")), "v1\n", "the reviewed BLOB is the baseline");
 
   // Marking the newer blob does NOT steal the older snapshot's mark.
   await reviewFile({ path: "f.txt", reviewed: true, view: "commit", commit: c2, workspace: root });
   assert.equal(fileOf(await buildCommitDiff(c1, { workspace: root })).reviewed, true);
   assert.equal(fileOf(await buildCommitDiff(c2, { workspace: root })).reviewed, true);
+  assert.equal(readReviewedSnapshot(path.join(root, "f.txt")), "v2\n", "the latest review moves the baseline");
 });
 
 test("turn view: light payloads carry the mark; a later turn with new content clears it", async () => {
@@ -155,13 +169,19 @@ test("turn view: light payloads carry the mark; a later turn with new content cl
 
   l1 = await lightOf(one.id);
   assert.equal(fileOf(l1).reviewed, true, "the light payload carries the reviewed flag");
+  assert.equal(fileOf(l1).reviewStale, false);
+  assert.equal(readReviewedSnapshot(file), "export const v = 1;\n", "the reviewed turn text is the baseline");
 
   const l2 = await lightOf(two.id);
   assert.equal(fileOf(l2).reviewed, false, "a turn with different content renders unchecked");
+  assert.equal(fileOf(l2).reviewStale, true, "the later turn has a delta against the reviewed v1");
+  assert.equal(readReviewedSnapshot(file), "export const v = 1;\n");
   assert.equal(fileOf(await lightOf(one.id)).reviewed, true, "the old snapshot keeps its own mark");
+  assert.equal(fileOf(await lightOf(one.id)).reviewStale, false);
 
   // Marking turn 2 must not steal turn 1's mark either.
   await reviewFile({ path: fileOf(l2).path, reviewed: true, view: "turn", turn: two.id, workspace: root });
   assert.equal(fileOf(await lightOf(two.id)).reviewed, true);
   assert.equal(fileOf(await lightOf(one.id)).reviewed, true);
+  assert.equal(readReviewedSnapshot(file), "export const v = 2;\n", "the baseline follows the latest review");
 });

@@ -36,6 +36,13 @@ workspace is refused) and an e2e section that clicks the header checkbox with
 a real mouse and watches it clear after a disk edit — the reactive refresh
 proves the whole loop, not just the DOM state.
 
+0.22.0 extends both: the store tests cover the reviewed-text snapshots
+(persistence, per-file and total caps, v1→v2 upgrade, a ref that escapes the
+dir, orphan GC), the server tests assert `reviewStale` plus the baseline text
+per view, and the same e2e section now waits for the "Since you reviewed"
+mini-diff (its rows contain the reviewed and the current line), then re-checks
+the box and asserts the delta disappears.
+
 ## Why this shape
 
 - **The pure logic does not know a browser exists.** All the revert algebra

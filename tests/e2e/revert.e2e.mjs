@@ -2313,9 +2313,12 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
     }, 5000);
     check(!!yStore,
       `Y: the mark is persisted server-side (${JSON.stringify(Object.keys(yStore?.files ?? {}).map((p) => path.basename(p)))})`);
+    // Expanded, so the delta block can hydrate the moment the file changes.
+    await expandFile(Y_REL);
 
     // The agent edits the cited file: the content changes → the mark no longer
-    // matches. The reactive refresh must UNCHECK it by itself.
+    // matches. The reactive refresh must UNCHECK it by itself, and the delta
+    // block appears with ONLY the reviewed→current change.
     const yDisk = readDisk(Y_REL);
     check(yDisk.includes("def render(tokens):"), "Y: the fixture needle is present before the edit");
     fs.writeFileSync(path.join(REPO, Y_REL), yDisk.replace("def render(tokens):", "def reviewed_edit(tokens):"));
@@ -2329,7 +2332,30 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
       yReset = !!(await waitForExpr(yCleared, 10000));
     }
     check(yReset, "Y: a changed file clears its own reviewed mark (reactive refresh)");
+    // The DELTA (0.22.0): the header chip + the mini-diff of reviewed→current
+    // inside their own container, ABOVE the main diff.
+    const yDelta = await waitForExpr(`(() => {
+      const e = __DA.rendered.get(${JSON.stringify(Y_REL)});
+      const chip = e?.section.querySelector(".fstale");
+      const box = e?.section.querySelector(".since-review");
+      const sr = box?.querySelector("diffs-container")?.shadowRoot;
+      const rows = sr ? [...sr.querySelectorAll("[data-line]")].map((r) => r.textContent ?? "") : [];
+      if (!chip || chip.hidden || !box || !rows.length) return null;
+      return { chip: chip.textContent, rows };
+    })()`, 15000);
+    check(!!yDelta, `Y: the header says the file changed since the review (${JSON.stringify(yDelta?.chip)})`);
+    check((yDelta?.rows ?? []).some((t) => t.includes("reviewed_edit")) &&
+      (yDelta?.rows ?? []).some((t) => t.includes("def render(tokens):")),
+      `Y: the delta block shows reviewed→current (${JSON.stringify((yDelta?.rows ?? []).slice(0, 8))})`);
     await shot("23-reviewed.png");
+
+    // Re-checking the box: the baseline becomes the current text, so the
+    // delta block (and its chip) go away.
+    const yAgain = await evalJs(yBox);
+    if (yAgain) await click(yAgain.x, yAgain.y);
+    check(await waitForExpr(yChecked, 8000), "Y: re-checking marks the NEW content reviewed");
+    check(await waitForExpr(`!document.querySelector(".since-review")`, 6000),
+      "Y: the since-review delta disappears once the new content is reviewed");
 
     // Restore the fixture exactly as section T does.
     execFileSync("git", ["-C", REPO, "checkout", "--", Y_REL]);

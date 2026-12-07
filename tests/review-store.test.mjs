@@ -106,3 +106,96 @@ test("store: re-marking the same content is idempotent", () => {
   store.mark("/repo/a.kt", sig);
   assert.deepEqual(store.sigs("/repo/a.kt"), [sig]);
 });
+
+test("snapshots: the reviewed TEXT is the delta baseline, one per file", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "da-review-snap-"));
+  const file = path.join(dir, "reviewed.json");
+  const store = createReviewStore(file);
+  const abs = "/repo/a.kt";
+  const sig = contentSig("reviewed content\n");
+  store.mark(abs, sig, "reviewed content\n");
+  assert.equal(store.readSnapshot(abs), "reviewed content\n");
+  assert.equal(store.snapshot(abs)?.sig, sig);
+
+  // A signature-only call (older callers/tests) keeps the baseline.
+  store.mark(abs, contentSig("other"), undefined);
+  assert.equal(store.readSnapshot(abs), "reviewed content\n");
+
+  // A new review REPLACES the baseline.
+  const sig2 = contentSig("newer review\n");
+  store.mark(abs, sig2, "newer review\n");
+  assert.equal(store.readSnapshot(abs), "newer review\n");
+
+  // null content = no text: the baseline goes, the mark stays.
+  store.mark(abs, contentSig("binary"), null);
+  assert.equal(store.readSnapshot(abs), null);
+  assert.equal(store.has(abs, contentSig("binary")), true);
+});
+
+test("snapshots: persistence across instances; unmarking the baseline forgets it", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "da-review-snap-persist-"));
+  const file = path.join(dir, "reviewed.json");
+  const sig = contentSig("x\n");
+  const s1 = createReviewStore(file);
+  s1.mark("/repo/a.kt", sig, "x\n");
+
+  const s2 = createReviewStore(file);
+  assert.equal(s2.readSnapshot("/repo/a.kt"), "x\n", "the snapshot survives a new instance");
+  s2.unmark("/repo/a.kt", sig);
+  assert.equal(createReviewStore(file).readSnapshot("/repo/a.kt"), null, "unmarking the baseline forgets the delta");
+  assert.equal(createReviewStore(file).hasAny("/repo/a.kt"), false);
+});
+
+test("snapshots: per-file cap and total budget (oldest evicted, marks stay)", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "da-review-snap-caps-"));
+  const file = path.join(dir, "reviewed.json");
+  const store = createReviewStore(file, { maxSnapshotChars: 4, maxSnapshotBytes: 5 });
+  // Over the char cap: no baseline, the mark still lands.
+  const bigSig = contentSig("abcdef");
+  store.mark("/repo/big.kt", bigSig, "abcdef");
+  assert.equal(store.readSnapshot("/repo/big.kt"), null);
+  assert.equal(store.has("/repo/big.kt", bigSig), true);
+
+  // Total budget: two 4-byte snapshots cannot coexist.
+  const a = contentSig("aaaa");
+  const b = contentSig("bbbb");
+  store.mark("/repo/a.kt", a, "aaaa");
+  store.mark("/repo/b.kt", b, "bbbb");
+  assert.equal(store.readSnapshot("/repo/a.kt"), null, "the oldest baseline was evicted");
+  assert.equal(store.readSnapshot("/repo/b.kt"), "bbbb");
+  assert.equal(store.hasAny("/repo/a.kt"), true, "the mark itself stays");
+});
+
+test("snapshots: a v1 file loads (marks only) and a v2 write upgrades it", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "da-review-snap-v1-"));
+  const file = path.join(dir, "reviewed.json");
+  const sig = contentSig("a");
+  fs.writeFileSync(file, JSON.stringify({ version: 1, files: { "/repo/a.kt": [sig] } }));
+  const store = createReviewStore(file);
+  assert.equal(store.has("/repo/a.kt", sig), true);
+  assert.equal(store.readSnapshot("/repo/a.kt"), null);
+  store.mark("/repo/a.kt", sig, "a");
+  const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(saved.version, 2);
+  assert.ok(saved.snapshots["/repo/a.kt"]);
+});
+
+test("snapshots: a ref that escapes the dir is ignored; orphans are swept", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "da-review-snap-gc-"));
+  const file = path.join(dir, "reviewed.json");
+  const snapDir = path.join(dir, "reviewed-snapshots");
+  fs.mkdirSync(snapDir, { recursive: true });
+  fs.writeFileSync(path.join(snapDir, "orphan.txt"), "orphan");
+  const sig = contentSig("a");
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      version: 2,
+      files: { "/repo/a.kt": [sig] },
+      snapshots: { "/repo/a.kt": { sig, file: "../escape.txt", bytes: 1, at: 1 } },
+    }),
+  );
+  const store = createReviewStore(file);
+  assert.equal(store.readSnapshot("/repo/a.kt"), null, "a path-y ref never points outside");
+  assert.equal(fs.existsSync(path.join(snapDir, "orphan.txt")), false, "an unreferenced snapshot is swept");
+});
