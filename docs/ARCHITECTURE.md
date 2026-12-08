@@ -246,20 +246,24 @@ used to vanish because the panel had nothing to diff. `deltaCurrentText` is
 the panel's single answer for the new side (payload text first, `reviewAfter`
 second).
 
-**The baseline covers every file the panel can show (0.23.4).** The snapshot
-cap was 200k chars while the server reads text up to `CONTENT_LIMIT` (300k
-bytes): a reviewed file over ~200k chars (the panel's own `main.js`, 238k)
-stored the mark with NO baseline, so the checkbox cleared on the next change
-and the delta could never appear — the reported "sometimes the change view is
-missing", deterministic per file size. The cap now equals the content limit,
-and a mark found WITHOUT a baseline is backfilled on the next payload that
-sees its content reviewed (the mark names that exact text, so it IS the
-reviewed text; one write per path, riding the same read budget). That also
-repairs marks made before 0.22.0 existed (54 of the live store's 131 paths at
-the time of the fix). The panel's kept-entry path re-runs
-`hydrateSinceReview` on every reconcile, so a delta that could not mount (a
-failed baseline read, text that landed later) retries instead of staying
-absent until the section is rebuilt.
+**The baseline covers every file the panel can show (0.23.4, 1M in 0.23.5).**
+The snapshot cap was 200k chars while a TURN entry's checkpoint text has no
+reader cap (the working view's reader stops at `CONTENT_LIMIT`, 300k bytes): a
+reviewed big file (the panel's own `main.js`, 238k) stored the mark with NO
+baseline, so the checkbox cleared on the next change and the delta could never
+appear — the reported "sometimes the change view is missing", deterministic
+per file size. The cap is now 1M chars (the 256 MB total budget is the real
+bound; a working-view baseline past 300k can never find its current side, so
+it only competes for space), and a mark found WITHOUT a baseline is backfilled
+on the next payload that sees its content reviewed (the mark names that exact
+text, so it IS the reviewed text; one write per path, riding the same read
+budget). That also repairs marks made before 0.22.0 existed (54 of the live
+store's 131 paths at the time of the fix). The panel's kept-entry path
+re-runs `hydrateSinceReview` on every reconcile, so a delta that could not
+mount (a failed baseline read, text that landed later) retries instead of
+staying absent until the section is rebuilt, and the delta's own `FileDiff`
+carries `tokenizeMaxLength` like the main diff — a 1M-char pair renders
+plain past the cap instead of entering pierre's whole-delta tokenizer.
 
 ## 4. The panel (`ui/src/main.js`) — the layer map
 

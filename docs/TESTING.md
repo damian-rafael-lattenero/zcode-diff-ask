@@ -87,7 +87,10 @@ under the content limit) keeps a baseline and turns a word-only edit into
 with NO snapshot before the server loads the store and proves the next payload
 backfills it on both paths — the working view (text from the work tree) and a
 light turn (text from the app's checkpoint) — with the edit after the backfill
-showing a delta.
+showing a delta. 0.23.5 pins the raised cap in
+`tests/review-store.test.mjs`: the default store keeps a 700k baseline (a
+turn's checkpoint text has no reader cap) and refuses one past 1M chars, with
+the mark still landing.
 
 ## Why this shape
 

@@ -43,12 +43,14 @@ const MAX_SIGS_PER_FILE = 8;
 // over the per-file cap is not kept (the delta is unavailable; the mark is
 // unaffected), and the total budget evicts the oldest snapshots first.
 const SNAPSHOT_DIR_NAME = "reviewed-snapshots";
-// The baseline must cover everything the panel can show (the server reads
-// text up to CONTENT_LIMIT = 300 000 bytes, and UTF-8 chars <= bytes). The
-// former 200k cap left every reviewed file over ~200k chars without a
-// baseline: the mark survived, the checkbox cleared on a change, and the
-// delta could never appear — the silent half of "since you reviewed".
-const MAX_SNAPSHOT_CHARS = 300_000;
+// The baseline covers the app's checkpoint text in turn views, which has no
+// reader cap (a working-view file is also capped at CONTENT_LIMIT = 300 000
+// bytes by the server's reader, but a turn entry is not). 1M chars keeps a
+// big reviewed file's delta alive; the 200k cap silently left every file over
+// ~200k without a baseline — the mark survived, the checkbox cleared on the
+// next change, and the delta could never appear. The TOTAL budget below is
+// the real bound: a baseline past it only competes for space.
+const MAX_SNAPSHOT_CHARS = 1_000_000;
 const MAX_SNAPSHOT_BYTES = 256 * 1024 * 1024;
 
 const sha1 = (text) => createHash("sha1").update(text, "utf8").digest("hex");

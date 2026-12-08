@@ -170,6 +170,22 @@ test("snapshots: per-file cap and total budget (oldest evicted, marks stay)", ()
   assert.equal(store.hasAny("/repo/a.kt"), true, "the mark itself stays");
 });
 
+test("snapshots: the default cap holds a 700k baseline and refuses 1.1M (0.23.5)", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "da-review-snap-default-"));
+  const store = createReviewStore(path.join(dir, "reviewed.json"));
+  // A turn's app-checkpoint text has no reader cap, so the baseline must
+  // outgrow the working view's CONTENT_LIMIT (300k bytes).
+  const big = "x".repeat(700_000);
+  assert.equal(store.canSnapshot(big), true);
+  store.mark("/repo/turn.kt", contentSig(big), big);
+  assert.equal(store.readSnapshot("/repo/turn.kt"), big, "the 700k baseline is kept");
+  const huge = "y".repeat(1_000_001);
+  assert.equal(store.canSnapshot(huge), false, "past 1M chars the baseline is refused, the mark is not");
+  store.mark("/repo/huge.kt", contentSig(huge), huge);
+  assert.equal(store.readSnapshot("/repo/huge.kt"), null);
+  assert.equal(store.hasAny("/repo/huge.kt"), true);
+});
+
 test("snapshots: a v1 file loads (marks only) and a v2 write upgrades it", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "da-review-snap-v1-"));
   const file = path.join(dir, "reviewed.json");

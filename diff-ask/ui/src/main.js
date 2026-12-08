@@ -3926,6 +3926,10 @@ async function hydrateSinceReview(entry) {
     lineHoverHighlight: "disabled",
     hunkSeparators: "line-info",
     collapsedContextThreshold: 4,
+    // Same policy as the main diff: a baseline can now reach 1M chars, and
+    // the whole delta must never enter pierre's tokenizer (the ~800 ms stall
+    // HL_MAX_LINES exists to avoid). Past the cap the delta renders plain.
+    tokenizeMaxLength: HL_MAX_LINES,
   });
   entry.reviewFd = fd;
   entry.reviewBox = box;
