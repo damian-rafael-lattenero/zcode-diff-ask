@@ -220,8 +220,9 @@ view and stores the same signature — one definition, two callers.
 
 **What changed since you reviewed (0.22.0)** rides the same store. The mark
 also keeps the reviewed TEXT — the latest review only, in
-`~/.zcode/diff-ask/reviewed-snapshots/` (one snapshot per path, ≤200 KB,
-256 MB total, oldest evicted first; the mark never depends on it). The payload
+`~/.zcode/diff-ask/reviewed-snapshots/` (one snapshot per path, ≤300 KB —
+everything the panel can show, 256 MB total, oldest evicted first; the mark
+never depends on it). The payload
 adds `reviewStale` when a baseline exists and the current content matches none
 of the reviewed signatures. The panel then shows an amber header chip and,
 above the main diff, a mini-diff of reviewed→current built by
@@ -244,6 +245,21 @@ the server (`reviewAfter`, resolved only for stale marked paths) — the chip
 used to vanish because the panel had nothing to diff. `deltaCurrentText` is
 the panel's single answer for the new side (payload text first, `reviewAfter`
 second).
+
+**The baseline covers every file the panel can show (0.23.4).** The snapshot
+cap was 200k chars while the server reads text up to `CONTENT_LIMIT` (300k
+bytes): a reviewed file over ~200k chars (the panel's own `main.js`, 238k)
+stored the mark with NO baseline, so the checkbox cleared on the next change
+and the delta could never appear — the reported "sometimes the change view is
+missing", deterministic per file size. The cap now equals the content limit,
+and a mark found WITHOUT a baseline is backfilled on the next payload that
+sees its content reviewed (the mark names that exact text, so it IS the
+reviewed text; one write per path, riding the same read budget). That also
+repairs marks made before 0.22.0 existed (54 of the live store's 131 paths at
+the time of the fix). The panel's kept-entry path re-runs
+`hydrateSinceReview` on every reconcile, so a delta that could not mount (a
+failed baseline read, text that landed later) retries instead of staying
+absent until the section is rebuilt.
 
 ## 4. The panel (`ui/src/main.js`) — the layer map
 

@@ -150,8 +150,12 @@ test("snapshots: per-file cap and total budget (oldest evicted, marks stay)", ()
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "da-review-snap-caps-"));
   const file = path.join(dir, "reviewed.json");
   const store = createReviewStore(file, { maxSnapshotChars: 4, maxSnapshotBytes: 5 });
-  // Over the char cap: no baseline, the mark still lands.
+  // Over the char cap: no baseline, the mark still lands. canSnapshot is the
+  // callers' pre-check, so a backfill never re-offers an unwritable text.
   const bigSig = contentSig("abcdef");
+  assert.equal(store.canSnapshot("abcdef"), false);
+  assert.equal(store.canSnapshot("abc"), true);
+  assert.equal(store.canSnapshot(null), false);
   store.mark("/repo/big.kt", bigSig, "abcdef");
   assert.equal(store.readSnapshot("/repo/big.kt"), null);
   assert.equal(store.has("/repo/big.kt", bigSig), true);

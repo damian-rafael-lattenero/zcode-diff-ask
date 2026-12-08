@@ -345,7 +345,19 @@ function annotateReviewedFiles(files, { currentText } = {}) {
       f.reviewStale = false;
       continue;
     }
-    f.reviewed = reviewStore.has(abs, reviewSigOf({ after: f.after, status: f.status, gone: f.gone, abs }));
+    const sig = reviewSigOf({ after: f.after, status: f.status, gone: f.gone, abs });
+    f.reviewed = reviewStore.has(abs, sig);
+    // Marks made before the baseline existed (a v1 store, or a review whose
+    // text was unavailable at click time) name THIS exact content: store it as
+    // the baseline once, so the NEXT change has a delta instead of silently
+    // none. One write per path — the snapshot guard skips it afterwards.
+    if (f.reviewed && reviewStore.snapshot(abs) === null && reviewBudget > 0) {
+      const text = typeof f.after === "string" ? f.after : currentText?.(f, abs);
+      if (reviewStore.canSnapshot(text)) {
+        reviewStore.mark(abs, sig, text);
+        reviewBudget -= text.length;
+      }
+    }
     // Stale (0.22.0): reviewed before, the CURRENT content is not one of the
     // reviewed ones, and a baseline text survived → the panel shows the delta.
     f.reviewStale = !f.reviewed && reviewStore.snapshot(abs) !== null;
@@ -2161,10 +2173,13 @@ async function annotateReviewedTurnEntries(entries) {
       return;
     }
     const c = await turnEntryContent(entry);
-    entry.reviewed = reviewStore.has(
-      abs,
-      reviewSigOf({ after: c.after, status: entry.status, gone: entry.gone ?? c.gone, abs }),
-    );
+    const sig = reviewSigOf({ after: c.after, status: entry.status, gone: entry.gone ?? c.gone, abs });
+    entry.reviewed = reviewStore.has(abs, sig);
+    // Backfill, same rule as the working view: a mark without a baseline that
+    // names this text gets one now, so the next change shows a delta.
+    if (entry.reviewed && reviewStore.snapshot(abs) === null && reviewStore.canSnapshot(c.after)) {
+      reviewStore.mark(abs, sig, c.after);
+    }
     entry.reviewStale = !entry.reviewed && reviewStore.snapshot(abs) !== null;
   });
   return entries;

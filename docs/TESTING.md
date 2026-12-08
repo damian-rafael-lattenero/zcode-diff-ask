@@ -80,6 +80,15 @@ live row and `latest` re-open at the newest steer; deleting a steer does not
 hide its predecessor. `tests/tools-turns.test.mjs` proves `fleet turns` reports
 the same segments instead of one lumped `turn_usage` row.
 
+0.23.4 covers the two ways the delta used to never appear. In
+`tests/server-review.test.mjs`, a 220k-char file (over the old snapshot cap,
+under the content limit) keeps a baseline and turns a word-only edit into
+`reviewStale`; `tests/server-review-backfill.test.mjs` seeds a legacy mark
+with NO snapshot before the server loads the store and proves the next payload
+backfills it on both paths — the working view (text from the work tree) and a
+light turn (text from the app's checkpoint) — with the edit after the backfill
+showing a delta.
+
 ## Why this shape
 
 - **The pure logic does not know a browser exists.** All the revert algebra

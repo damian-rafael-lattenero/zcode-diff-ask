@@ -253,3 +253,30 @@ test("turn view: deferred entries carry a content revision that moves with the t
   const c = await buildTurnFile(one.id, f.path, { workspace: root });
   assert.equal(c.after, v2, "the per-file read is the second write, not the first");
 });
+
+test("a reviewed file over the old 200k cap keeps its baseline (0.23.4)", async () => {
+  const root = makeRepo();
+  // 220k chars: over the old snapshot cap, under the server's 300k content
+  // limit — the panel shows this text, so the baseline must cover it. Before
+  // 0.23.4 the mark was stored with NO baseline: the box cleared on the next
+  // change and the delta could never appear.
+  const v1 = Array.from({ length: 5000 }, (_, i) => `line ${String(i).padStart(6, "0")} padding padding padding padding\n`).join("");
+  assert.ok(v1.length > 200_000 && v1.length < 300_000, `fixture size ${v1.length}`);
+  const abs = path.join(root, "big.txt");
+  fs.writeFileSync(abs, v1);
+  await setActiveWorkspace(root);
+
+  const fileOf = (p) => p.files.find((f) => f.path === "big.txt");
+  const marked = await reviewFile({ path: "big.txt", reviewed: true, view: "working", workspace: root });
+  assert.equal(marked.ok, true);
+  assert.equal(readReviewedSnapshot(abs), v1, "the 220k text is a baseline");
+  assert.equal(fileOf(await buildDiff({ workspace: root })).reviewed, true);
+
+  // A word-only edit: same line count, same numstat — the content sig moves.
+  const v2 = v1.replace("line 000000", "line 000000-EDITED");
+  fs.writeFileSync(abs, v2);
+  const p = await buildDiff({ workspace: root });
+  assert.equal(fileOf(p).reviewed, false, "the change clears the mark");
+  assert.equal(fileOf(p).reviewStale, true, "the big file has a delta, not a silent none");
+  assert.equal(readReviewedSnapshot(abs), v1, "the baseline is still the reviewed text");
+});

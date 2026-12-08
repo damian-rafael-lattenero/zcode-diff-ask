@@ -4495,6 +4495,11 @@ function renderAll() {
         if (typeof kept.fileData.before === "string" || typeof kept.fileData.after === "string")
           kept.pendingContent = false;
       }
+      // A kept entry never re-runs hydration, so a delta block that could not
+      // mount (a baseline read that failed, a text that landed later) would
+      // stay missing until the whole section was rebuilt. The guard inside is
+      // a no-op once the block exists — an open entry retries here.
+      if (!kept.section.classList.contains("collapsed")) void hydrateSinceReview(kept);
       rendered.delete(f.path);
       rendered.set(f.path, kept); // emission order = map order
       root.appendChild(kept.section);

@@ -43,7 +43,12 @@ const MAX_SIGS_PER_FILE = 8;
 // over the per-file cap is not kept (the delta is unavailable; the mark is
 // unaffected), and the total budget evicts the oldest snapshots first.
 const SNAPSHOT_DIR_NAME = "reviewed-snapshots";
-const MAX_SNAPSHOT_CHARS = 200_000;
+// The baseline must cover everything the panel can show (the server reads
+// text up to CONTENT_LIMIT = 300 000 bytes, and UTF-8 chars <= bytes). The
+// former 200k cap left every reviewed file over ~200k chars without a
+// baseline: the mark survived, the checkbox cleared on a change, and the
+// delta could never appear — the silent half of "since you reviewed".
+const MAX_SNAPSHOT_CHARS = 300_000;
 const MAX_SNAPSHOT_BYTES = 256 * 1024 * 1024;
 
 const sha1 = (text) => createHash("sha1").update(text, "utf8").digest("hex");
@@ -235,6 +240,16 @@ export function createReviewStore(filePath, opts = {}) {
     },
     size() {
       return files.size;
+    },
+    /**
+     * Would `writeSnapshot` keep this text? The callers that backfill an old
+     * mark ask FIRST: a text over the cap would drop the ref and the mark
+     * would be re-offered on every payload — one wasted persist each time.
+     */
+    canSnapshot(content) {
+      if (typeof content !== "string") return false;
+      if (content.length > maxSnapshotChars) return false;
+      return Buffer.byteLength(content, "utf8") <= maxSnapshotBytes;
     },
     /**
      * Mark one content signature as reviewed (idempotent, bounded).
