@@ -1710,7 +1710,7 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
     const add = rows.find((r) => r.dataset.lineType === "change-addition" && (r.textContent ?? "").includes("answer() -> u32"));
     const del = rows.find((r) => r.dataset.lineType === "change-deletion" && (r.textContent ?? "").includes("answer() -> u32"));
     return {
-      patchPath: String(e._hlCache?.key ?? "").startsWith("patch|"),
+      rowsPath: e._hlCache?.mode === "rows", // 0.23.0: patch-only colours come from the rendered rows
       hlN: rows.filter((r) => r.dataset.hl).length,
       total: rows.length,
       changed: add?.textContent ?? null,
@@ -1718,7 +1718,7 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
       rust: (__DA_HL_READY?.langs?.() ?? []).includes("rust"),
     };
   })()`);
-  check(bigHl.patchPath === true, "R2: big.rs colored through the PATCH path (no before/after)");
+  check(bigHl.rowsPath === true, "R2: big.rs colored through the ROWS path (patch-only, no before/after)");
   check(bigHl.rust === true, "R2: the rust grammar was fetched on demand");
   check(bigHl.hlN > 0, `R2: big.rs gets COLORIZED (${bigHl.hlN}/${bigHl.total} rows with dataset.hl)`);
   check(bigHl.changed === "pub fn answer() -> u32 { 42 }",
@@ -1735,7 +1735,7 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
   const smallHl = await evalJs(`(() => {
     const e = [...__DA.rendered.values()].find((x) => x.path === "small.rs");
     const rows = [...e.body.querySelector("diffs-container").shadowRoot.querySelectorAll("[data-line]")].filter((r) => !r.querySelector("[data-line]"));
-    return { fullPath: !String(e._hlCache?.key ?? "").startsWith("patch|"), hlN: rows.filter((r) => r.dataset.hl).length };
+    return { fullPath: e._hlCache?.mode !== "rows", hlN: rows.filter((r) => r.dataset.hl).length };
   })()`);
   check(smallHl.fullPath && smallHl.hlN > 0, "R2: the SAME extension colors through the full-content path too");
   await shot("17b-patch-only-highlight.png");
