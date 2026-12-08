@@ -2185,7 +2185,7 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
     const viewX = await evalJs(`(() => ({
       source: __DA.diffData?.turn?.source ?? null,
       light: __DA.diffData?.light ?? null,
-      files: (__DA.diffData?.files ?? []).map((f) => ({ path: f.path, status: f.status, deferred: f.deferred, before: f.before, after: f.after, added: f.added, deleted: f.deleted })),
+      files: (__DA.diffData?.files ?? []).map((f) => ({ path: f.path, status: f.status, deferred: f.deferred, before: f.before, after: f.after, added: f.added, deleted: f.deleted, contentRev: f.contentRev })),
       heads: [...document.querySelectorAll(".turn-repo-head")].map((h) => ${rowText("(h)")}),
     }))()`);
     check(viewX.source === "app", `X: the turn comes from the app (${viewX.source})`);
@@ -2197,6 +2197,10 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
     check(viewX.light === true, `X: the turn arrives light — headers, content per file (light=${viewX.light})`);
     check(viewX.files.every((f) => f.deferred === true && f.before === undefined && f.after === undefined),
       `X: el payload liviano no lleva before/after (${JSON.stringify(viewX.files.map((f) => [f.deferred, f.before, f.after]))})`);
+    // 0.22.1: the deferred text has an identity the panel's per-file cache can
+    // key on — without it a same-count rewrite kept serving the pre-change text.
+    check(viewX.files.every((f) => /^w:\d+$/.test(f.contentRev ?? "")),
+      `X: every deferred file carries its content revision (${JSON.stringify(viewX.files.map((f) => f.contentRev))})`);
     check(viewX.files.map((f) => `${f.added}/${f.deleted}`).join(",") === "1/0,1/1", `X: the +N −M are the app's (${JSON.stringify(viewX.files.map((f) => [f.added, f.deleted]))})`);
     // Expanding fetches THAT file's content (the Edit's before rebuilt through
     // the app's patch applier) and caches it.

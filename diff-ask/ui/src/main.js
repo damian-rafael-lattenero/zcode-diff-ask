@@ -3578,9 +3578,10 @@ function renderFileInner(f) {  const section = document.createElement("section")
   const reviewBtn = head.querySelector(".freview");
   const staleChip = head.querySelector(".fstale");
   // The chip is only honest when the panel can actually render the delta: text
-  // content present, or a deferred file whose content will land on expand.
+  // content present (the payload's own or the server's `reviewAfter`), or a
+  // deferred file whose content will land on expand (0.22.1).
   const paintStale = () => {
-    staleChip.hidden = !(f.reviewStale && (f.deferred || typeof f.after === "string"));
+    staleChip.hidden = !(f.reviewStale && (f.deferred || deltaCurrentText(f) !== null));
   };
   const paintReview = () => {
     const on = Boolean(f.reviewed);
@@ -3631,7 +3632,12 @@ function renderFileInner(f) {  const section = document.createElement("section")
     turnId: diffData?.turn?.id ?? null,
     pendingContent: Boolean(f.deferred),
     contentState: f.deferred ? "idle" : "ready",
-    rev: `${f.note ?? ""}|${f.added ?? ""}|${f.deleted ?? ""}`,
+    // The content cache's identity (0.22.1): `contentRev` is the server's
+    // cheap proof that the deferred text changed (a write count, a blob's
+    // commit, a file's stat). Without it a word-only edit kept counts and note
+    // equal and the cache served the PRE-review text — the delta then saw
+    // reviewed === current and rendered nothing.
+    rev: `${f.contentRev ?? ""}|${f.note ?? ""}|${f.added ?? ""}|${f.deleted ?? ""}`,
   };
   head.addEventListener("click", (e) => {
     if (e.target.closest("button")) return;
@@ -3759,10 +3765,21 @@ function dropSinceReview(entry) {
   entry.reviewBox = null;
 }
 
+// The delta's CURRENT side (0.22.1): the content this view shows when it
+// rides the payload, or the server-resolved `reviewAfter` when the payload
+// budget omitted it (working view only — the text is still the same file the
+// main diff's patch describes). null = no text to diff, no chip, never a lie.
+function deltaCurrentText(f) {
+  if (typeof f?.after === "string") return f.after;
+  if (typeof f?.reviewAfter === "string") return f.reviewAfter;
+  return null;
+}
+
 async function hydrateSinceReview(entry) {
   const f = entry.fileData;
   if (!f?.reviewStale || entry.reviewFd || !entry.section || !entry.body) return;
-  if (typeof f.after !== "string" || !f.absPath) return;
+  const current = deltaCurrentText(f);
+  if (current == null || !f.absPath) return;
   let text = reviewTexts.get(f.absPath);
   if (text === undefined) {
     if (entry.reviewTextLoading) return;
@@ -3784,7 +3801,7 @@ async function hydrateSinceReview(entry) {
       entry.reviewTextLoading = false;
     }
   }
-  if (text == null || text === f.after || entry.reviewFd) return;
+  if (text == null || text === current || entry.reviewFd) return;
   const box = document.createElement("div");
   box.className = "since-review";
   const boxHead = document.createElement("div");
@@ -3810,7 +3827,7 @@ async function hydrateSinceReview(entry) {
   fd.render({
     fileContainer: host,
     oldFile: { name: `${f.path} (reviewed)`, contents: text, lang },
-    newFile: { name: f.path, contents: f.after, lang },
+    newFile: { name: f.path, contents: current, lang },
   });
   fd.setThemeType(theme);
 }
@@ -4116,6 +4133,9 @@ function renderAll() {
           // A stale flag that flipped must rebuild (the delta block lives in
           // the section, not in fileData) — same blind spot as `reviewed`.
           (prev.fileData.reviewStale ?? false) === (f.reviewStale ?? false) &&
+          // A deferred file's content identity changed: its mounted diff and
+          // its since-review block hold text from the previous revision.
+          (prev.fileData.contentRev ?? "") === (f.contentRev ?? "") &&
           sameContent,
       ),
     );
@@ -4338,6 +4358,7 @@ function renderAll() {
         kept.fileData.repoLabel = f.repoLabel;
         kept.fileData.binary = f.binary;
         kept.fileData.gone = f.gone;
+        kept.fileData.contentRev = f.contentRev;
         if (typeof kept.fileData.before === "string" || typeof kept.fileData.after === "string")
           kept.pendingContent = false;
       }

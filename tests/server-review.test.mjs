@@ -21,6 +21,7 @@ const {
   buildCommitDiff,
   buildDiff,
   buildTurnDiff,
+  buildTurnFile,
   listTurns,
   processInbox,
   readReviewedSnapshot,
@@ -184,4 +185,71 @@ test("turn view: light payloads carry the mark; a later turn with new content cl
   assert.equal(fileOf(await lightOf(two.id)).reviewed, true);
   assert.equal(fileOf(await lightOf(one.id)).reviewed, true);
   assert.equal(readReviewedSnapshot(file), "export const v = 2;\n", "the baseline follows the latest review");
+});
+
+test("working view: the content budget omits a reviewed file's text — the delta still gets it (0.22.1)", async () => {
+  const root = makeRepo();
+  // MAX_CONTENT_FILES (250) keeps the FIRST entries: the reviewed file sorts
+  // last, so its `after` never rides the payload — the exact case where the
+  // chip used to vanish because the panel had no text to diff.
+  const dirs = Array.from({ length: 250 }, (_, i) => `a${String(i).padStart(3, "0")}.txt`);
+  const paths = [...dirs, "z-reviewed.txt"];
+  for (const p of paths) fs.writeFileSync(path.join(root, p), "line one\n");
+  commitAll(root, "init");
+  for (const p of paths) fs.writeFileSync(path.join(root, p), "line one changed\n");
+  await setActiveWorkspace(root);
+
+  const abs = path.join(root, "z-reviewed.txt");
+  const marked = await reviewFile({ path: "z-reviewed.txt", reviewed: true, view: "working", workspace: root });
+  assert.equal(marked.ok, true);
+  assert.equal(readReviewedSnapshot(abs), "line one changed\n");
+  fs.writeFileSync(abs, "line two changed\n"); // same line count: no numstat signal
+
+  const p = await buildDiff({ workspace: root });
+  const f = p.files.find((x) => x.path === "z-reviewed.txt");
+  assert.ok(f, "the reviewed file is in the payload");
+  assert.equal(typeof f.after, "undefined", "the content budget omitted the text");
+  assert.equal(f.reviewed, false, "the new content is not the reviewed one");
+  assert.equal(f.reviewStale, true, "a baseline exists, so the file is stale");
+  assert.equal(f.reviewAfter, "line two changed\n", "the server resolves the delta's current side");
+});
+
+test("turn view: deferred entries carry a content revision that moves with the text (0.22.1)", async () => {
+  const store = createAppStore(fs.mkdtempSync(path.join(os.tmpdir(), "da-review-rev-appstore-")));
+  Object.assign(process.env, store.env);
+  const root = makeRepo();
+  const T0 = Date.now() - 60 * 60_000;
+  const sid = `sess_rev_${Date.now().toString(36)}`;
+  store.know(sid);
+  const INBOX = path.join(STATE, "turn-events.jsonl");
+  const iso = (ms) => new Date(ms).toISOString();
+  const sendEvent = (ev) => fs.appendFileSync(INBOX, `${JSON.stringify(ev)}\n`);
+  const file = path.join(root, "src", "rev.ts");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+
+  await setActiveWorkspace(root);
+  sendEvent({ type: "prompt", sid, cwd: root, prompt: "two writes", at: iso(T0) });
+  await processInbox();
+  const v1 = "export const v = 1;\n";
+  const v2 = "export const v = 2;\n";
+  fs.writeFileSync(file, v1);
+  store.checkpoint(sid, T0 + 10_000, "Write", [written(file, v1)]);
+  // A second write whose LINE COUNTS are identical: nothing in status or
+  // numstat moves, so the content's identity is the only revision signal.
+  fs.writeFileSync(file, v2);
+  store.checkpoint(sid, T0 + 20_000, "Edit", [edited(file, v1, v2)]);
+  sendEvent({ type: "stop", sid, cwd: root, reply: "ok", at: iso(T0 + 30_000) });
+  await processInbox();
+
+  const turns = await listTurns();
+  const one = turns.turns.find((t) => t.prompt === "two writes");
+  assert.ok(one, "the turn is listed");
+  const light = await buildTurnDiff(one.id, { withContent: false });
+  const f = light.files.find((x) => x.path.endsWith("/src/rev.ts"));
+  assert.ok(f, "the file is in the light payload");
+  assert.equal(f.deferred, true);
+  assert.equal(f.contentRev, "w:2", "two checkpoints → the content revision moved");
+  assert.match(f.note ?? "", /2 escrituras/);
+  const c = await buildTurnFile(one.id, f.path, { workspace: root });
+  assert.equal(c.after, v2, "the per-file read is the second write, not the first");
 });

@@ -30,7 +30,7 @@ import zlib from "node:zlib";
 import { foldTurnEvent, reopenWindows, sliceByWindow, TURN_OPEN_MAX_MS, PROMPT_MAX, REPLY_MAX, TURN_LANES_CAP } from "./turn-fold.mjs";
 import { appTurnFiles, appTurnRecords } from "./app-store.mjs";
 import { catBatchShow } from "./git-batch.mjs";
-import { createReviewStore, reviewSigOf } from "./review-store.mjs";
+import { createReviewStore, reviewSigOf, statSig } from "./review-store.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.join(HERE, "..");
@@ -327,7 +327,17 @@ export function absPathOf(f, ws = "") {
 // happens at payload build, so a content change clears the box by itself — the
 // panel never owns the decision. A path with no mark skips the comparison
 // entirely (no hashing, no content read).
-function annotateReviewedFiles(files) {
+//
+// `currentText` (0.22.1) is the view's own reader for the delta's current
+// side. The payload budget can omit `after` from a file that IS readable (the
+// first MAX_CONTENT_FILES / MAX_PATCH_BYTES cap); without this, the server
+// knew the file was stale and the panel had no text to diff, so the chip and
+// the mini-diff silently vanished. Only stale paths pay the read.
+function annotateReviewedFiles(files, { currentText } = {}) {
+  // `reviewAfter` rides the SAME budget as the payload's own content: a mass
+  // review of many big files must never turn one read into megabytes. Files
+  // past it keep their mark; their delta waits for the next read.
+  let reviewBudget = MAX_PATCH_BYTES;
   for (const f of files) {
     const abs = f.absPath || "";
     if (!abs || !reviewStore.hasAny(abs)) {
@@ -339,6 +349,13 @@ function annotateReviewedFiles(files) {
     // Stale (0.22.0): reviewed before, the CURRENT content is not one of the
     // reviewed ones, and a baseline text survived → the panel shows the delta.
     f.reviewStale = !f.reviewed && reviewStore.snapshot(abs) !== null;
+    if (f.reviewStale && typeof f.after !== "string" && currentText && reviewBudget > 0) {
+      const text = currentText(f, abs);
+      if (typeof text === "string") {
+        f.reviewAfter = text;
+        reviewBudget -= text.length;
+      }
+    }
   }
   return files;
 }
@@ -666,6 +683,9 @@ export async function buildDiff({ includePatches = true, workspace = activeWorks
   const pruned = pruneList(files, truncated);
   const wireFiles = annotateReviewedFiles(
     pruned.files.map((f) => ({ ...f, absPath: absPathOf(f, ws) })),
+    // The live work tree is this view's text: a reviewed file the payload
+    // budget left without `after` still gets its delta (0.22.1).
+    { currentText: (f) => readWorkFile(f.path, ws) },
   );
   return {
     workspace: ws,
@@ -686,23 +706,29 @@ export async function buildDiff({ includePatches = true, workspace = activeWorks
 
 // Workspace-diff payload cache: an unchanged tree serves the built payload
 // instead of re-running the whole pipeline (name-status + numstat + enrichment
-// + patches). The key is the EVENT-driven dirty flag — NOT the git signature,
-// which is blind to content-only edits (a surgical revert preserves status and
-// numstat; serving the pre-edit payload left the panel's revert base stale and
-// every next revert conflicted, the e2e's live receipt). The dirty flag is set
-// by the RAW fs event, so an edit invalidates the cache even between the
-// debounced settles; errors are never cached, so a transient git failure
-// retries on the next read.
-let diffCache = { key: null, payload: null };
+// + patches). The key is the TREE'S OWN SIGNATURE (status + numstat +
+// mtime:size of the changed files), not an event-driven dirty flag: macOS
+// fs.watch loses events, and a cache keyed on "did the watcher speak?" served
+// the pre-edit payload — checkbox still checked, since-review delta gone, even
+// a forced ⟳ reading the lie — until some unrelated event moved. The
+// signature is two git spawns (~90 ms on a 19.5k-file repo); the full build it
+// replaces is many more, and the signature still saves the bulk. Taken BEFORE
+// the build: a write landing during the build makes the next read rebuild,
+// never re-labels a stale payload. A transient git error = no verdict, build
+// fresh and cache nothing.
+let diffCache = { key: null, sig: null, payload: null };
 // Exported for the unit tests (the panel-facing seam; buildDiff feeds it).
 export async function cachedWorkspaceDiff() {
-  ensureWatchers(); // the dirty flag is only as honest as the armed watchers
-  if (!treeDirty && diffCache.key === activeWorkspace) return diffCache.payload;
-  const payload = await buildDiff();
-  if (!payload.error) {
-    diffCache = { key: activeWorkspace, payload };
-    treeDirty = false;
+  ensureWatchers();
+  let sig = null;
+  try {
+    sig = await signature();
+  } catch {
+    sig = null;
   }
+  if (sig !== null && diffCache.key === activeWorkspace && sig === diffCache.sig) return diffCache.payload;
+  const payload = await buildDiff();
+  if (!payload.error && sig !== null) diffCache = { key: activeWorkspace, sig, payload };
   return payload;
 }
 
@@ -1192,6 +1218,9 @@ export function outsideEntry(raw, home = os.homedir()) {
     repo: home,
     note: gone ? "deleted in the turn (outside git)" : "fuera de git",
     ...(gone ? { gone: true } : {}),
+    // Outside files are read live: the disk identity is their content
+    // revision for the panel's per-file cache (0.22.1).
+    contentRev: statSig(abs),
     _src: { outside: true, abs },
   };
 }
@@ -1567,6 +1596,9 @@ async function turnEntries(repos, outside = [], { withContent = true } = {}) {
           status: f.status, path: key,
           ...(f.oldPath ? { oldPath: `${label}/${f.oldPath}` } : {}),
           repo: root, repoLabel: label, commit: c.short, note: `commit ${c.short} · ${c.subject}`,
+          // The content behind a deferred entry is the blob at THIS commit —
+          // immutable, so its identity is the commit itself (0.22.1).
+          contentRev: `c:${c.hash}`,
           _src: { commit: c.hash, rel: f.path, oldRel: f.oldPath, abs: path.join(root, f.path) },
         });
         const n = got.nums.get(f.path);
@@ -1581,6 +1613,9 @@ async function turnEntries(repos, outside = [], { withContent = true } = {}) {
         status: f.status, path: key,
         ...(f.oldPath ? { oldPath: `${label}/${f.oldPath}` } : {}),
         repo: root, repoLabel: label, note: "uncommitted",
+        // A dirty file's content is the LIVE work tree: its disk identity is
+        // the revision the panel's per-file cache must not outlive (0.22.1).
+        contentRev: statSig(path.join(root, f.path)),
         _src: { dirty: true, rel: f.path, oldRel: f.oldPath, abs: path.join(root, f.path) },
       });
     }
@@ -1677,6 +1712,9 @@ async function appTurnEntries(items, { withContent = true } = {}) {
         repo: g.path,
         repoLabel: g.label,
         note: `${item.writeCount} escritura${item.writeCount === 1 ? "" : "s"} · ${item.toolNames.join(" + ")}`,
+        // Each checkpoint is one write: the count is the app's cheap identity
+        // of the content, so a light entry's cached text dies on the next one.
+        contentRev: `w:${item.writeCount}`,
         _src: { app: true, abs: item.path, item },
         // Nothing to show (the app kept no final content and its patch
         // cannot rebuild it): the honest plain note, not an empty diff box.
@@ -2382,7 +2420,7 @@ export async function reviewFile({ path: rel, reviewed, view = "working", turn =
   else reviewStore.unmark(target.abs, target.sig);
   // The working payload is cached whole: the next read must carry the new
   // flag, or a reopened panel would paint the pre-click checklist.
-  diffCache = { key: null, payload: null };
+  diffCache = { key: null, sig: null, payload: null };
   return { ok: true, reviewed: Boolean(reviewed), absPath: target.abs, path: rel };
 }
 
@@ -2398,10 +2436,6 @@ let worktreeWatcher = null;
 let gitWatcher = null;
 let debounce = null;
 let lastSig = null;
-// Set by the RAW fs event (not the debounced settle): any disk write —
-// including a CONTENT-ONLY edit that leaves status and numstat untouched —
-// invalidates the workspace-diff cache at once (see cachedWorkspaceDiff).
-let treeDirty = true;
 
 function sendNotification(method, params) {
   writeStdout(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
@@ -2442,7 +2476,6 @@ async function signature() {
 
 function onFsEvent(_evt, file) {
   if (file && file.split("/")[0] === ".git" && !gitWatcher) return; // covered below
-  treeDirty = true; // raw event = the tree MAY differ from the last build
   clearTimeout(debounce);
   debounce = setTimeout(async () => {
     try {

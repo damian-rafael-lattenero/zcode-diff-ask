@@ -43,6 +43,14 @@ per view, and the same e2e section now waits for the "Since you reviewed"
 mini-diff (its rows contain the reviewed and the current line), then re-checks
 the box and asserts the delta disappears.
 
+0.22.1 adds the two cases that made the delta silently vanish: a working-view
+file the content budget left without `after` (251 files; the reviewed one
+sorts last) now ships `reviewAfter`, resolved only for stale marked paths;
+and a light turn entry carries `contentRev` (two same-count writes → `w:2`
+while the per-file read is the SECOND write), the identity the panel's
+content cache and section reuse now key on. The e2e's section X asserts every
+deferred file carries a `contentRev`.
+
 ## Why this shape
 
 - **The pure logic does not know a browser exists.** All the revert algebra

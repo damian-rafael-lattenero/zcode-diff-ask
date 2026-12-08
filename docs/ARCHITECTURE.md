@@ -146,8 +146,13 @@ resurrect the other.
 
 **Reactivity**: `resources/subscribe` → `fs.watch` (worktree + `.git`,
 600 ms debounce) → it only notifies if the **git signature** changed (status
-+ numstat + HEAD + upstream). The panel re-reads the resource when it
-receives `resources/updated`.
++ numstat + HEAD + upstream + mtime:size of the changed files). The panel
+re-reads the resource when it receives `resources/updated`. The workspace
+payload cache VERIFIES the same signature on every read (0.22.1): macOS
+fs.watch loses events, and a cache keyed only on the watcher's dirty flag
+served the pre-edit payload — checked box, no delta, even a forced ⟳ reading
+the lie — until an unrelated event moved. Two spawns per read buy the
+guarantee that a cache hit is the tree's current truth.
 
 **Tools**: `get_diff` (opens the panel), `list_commits`,
 `get_commit_diff`, `list_turns`/`get_turn_diff`, `delete_turn`/`clear_turns`,
@@ -195,6 +200,19 @@ HEAD; the delta is a second baseline, so it gets its own block, its own
 red/green and no overlay. Re-reviewing moves the baseline to the current text
 (the block disappears); unmarking forgets it.
 
+**The delta cannot silently disappear (0.22.1).** Two holes closed. (1) The
+light turn payload now carries `contentRev` per deferred file — the app's
+write count (`w:`), a commit blob's hash (`c:`), or a dirty/outside file's
+disk stat (`stat:`) — and the panel keys its per-file
+content cache AND its section-reuse decision on it: a same-count rewrite whose
+counts and note did not move used to keep serving the pre-change text, so the
+delta compared reviewed === current and rendered nothing. (2) A working-view
+file the payload budget left without `after` still gets its current text from
+the server (`reviewAfter`, resolved only for stale marked paths) — the chip
+used to vanish because the panel had nothing to diff. `deltaCurrentText` is
+the panel's single answer for the new side (payload text first, `reviewAfter`
+second).
+
 ## 4. The panel (`ui/src/main.js`) — the layer map
 
 ```
@@ -223,8 +241,10 @@ shimmer rows until its content lands, and a failed fetch leaves an honest
 note + Retry. Caches: view payloads per URI (switch-back renders the
 cached headers first — stale-while-revalidate, then the signature
 short-circuit skips the rebuild when nothing changed) and file contents per
-turn+path+REVISION (the app's write count rides the header, so a live turn
-that gets another write fetches fresh content instead of a stale diff).
+turn+path+`contentRev` (0.22.1: the payload's content identity — write count,
+blob commit or disk stat — so a live turn that gets another write, or a dirty
+file edited with the same line counts, fetches fresh content instead of a
+stale diff).
 Hover prefetches (one turn read, at most two file reads). Highlighting is
 skipped above 200 KB per side or 1,200 lines: content and diff stay complete,
 only the colors are not painted.
