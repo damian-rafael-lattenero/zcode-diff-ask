@@ -255,9 +255,10 @@ turn+path+`contentRev` (0.22.1: the payload's content identity — write count,
 blob commit or disk stat — so a live turn that gets another write, or a dirty
 file edited with the same line counts, fetches fresh content instead of a
 stale diff).
-Hover prefetches (one turn read, at most two file reads). Highlighting is
-skipped above 200 KB per side or 1,200 lines: content and diff stay complete,
-only the colors are not painted.
+Hover prefetches (one turn read, at most two file reads). Whole-FILE
+highlighting is skipped above 200 KB per side or 1,200 lines: content and diff
+stay complete, and since 0.23.0 the entry paints from its visible ROWS instead
+(§7).
 
 **Big files & highlighting (0.11.1)**: expanding a 3.5k-line file used to
 block the main thread ~800 ms INSIDE `FileDiff.render` — pierre's own
@@ -469,6 +470,21 @@ SEVERAL sibling spans and writing only the first left the rest = **duplicated
 text** (a real 0.9.7 bug, invisible to the rig until the rig learned to assert
 EXACT text). Idempotent per theme (`dataset.hl`), re-painted on hunk expansion;
 in edit mode it does not run (§6).
+
+**Past the caps, the rows are the source (0.23.0).** Two kinds of entry used to
+stay plain while siblings of the SAME extension colored. (1) PATCH-ONLY: the
+server caps whole-file content (`CONTENT_LIMIT` 300 KB per side, the shared
+1.5 MB payload budget, `MAX_CONTENT_FILES` 250), so a big commit carries a
+`-U10` patch and the entry renders with no `before`/`after` at all. (2) OVER THE
+UI BUDGET: content is present but past `HL_MAX_CHARS`/`HL_MAX_LINES` — the
+`main.js` case (236 KB, 5.4k lines). For both, `hlColorizeRows` tokenizes the
+rows pierre drew: `hl-patch.js` groups them per hunk (a gap in pierre's unified
+line index) and per SIDE (context belongs to both), so a multi-line
+comment/string inside a hunk keeps its state; collapsed lines between hunks are
+unknown, so each hunk is its own run. The work is bounded by what is on screen
+(the same 1,200-row / 200 KB budget), not by the file — a 5k-line file with a
+20-line diff tokenizes 20 lines. Files inside every budget keep the exact
+whole-file path (`mode: "file"`; the row path remembers `mode: "rows"`).
 
 ## 8. Box colors — derived, never fixed
 

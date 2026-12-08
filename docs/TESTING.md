@@ -57,6 +57,16 @@ and waits for the panel's payload to move to `contentRev: "w:2"` with NO
 refresh call — the app-artifacts watcher is the only event that can have
 repainted it.
 
+0.23.0 splits the coloring path in two and tests both. `tests/hl-patch.test.mjs`
+proves the pure core: rows group per hunk, each side tokenizes its own lines in
+document order, a gap in pierre's unified index starts a new run, and a
+tokenizer with no answer paints nothing (no failure memoized). E2e section R2
+opens a temp repo with three `.rs` files — one past the server's
+`CONTENT_LIMIT` (patch only), one past the UI's whole-file budget with content
+present (the `main.js` case), one small — and asserts each paints: the first
+two through the ROW path with exact changed/deleted text and the rust grammar
+fetched on demand, the small one through the whole-file path.
+
 ## Why this shape
 
 - **The pure logic does not know a browser exists.** All the revert algebra

@@ -1663,38 +1663,51 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
   try { fs.rmSync(MEGA_DIR, { recursive: true, force: true }); } catch {}
   await shot("17-mega-commit.png");
 
-  // ============ R2. past the content cap, colors still come (0.23.0) ============
-  // The server caps whole-file content (CONTENT_LIMIT 300 KB, the shared
-  // payload budget, MAX_CONTENT_FILES): an over-cap file travels as a -U10
-  // patch and pierre renders it without source text. Damian's report: most
-  // files colored, some of the SAME extension plain. The colors now come from
-  // the rows themselves, so big.rs paints exactly like small.rs.
+  // ============ R2. past the caps, colors still come (0.23.0) ============
+  // Two ways a file of a common type used to stay PLAIN while its siblings
+  // colored: big.rs is past CONTENT_LIMIT (300 KB) and travels as a -U10
+  // patch, with no before/after to tokenize; medium.rs HAS content but is past
+  // the UI's whole-file budget (HL_MAX_CHARS 200_000 / HL_MAX_LINES 1200) —
+  // the 236 KB main.js case. Both now paint from their ROWS; small.rs keeps
+  // the exact whole-file path.
   const PATCH_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "da-e2e-patch-"));
   execFileSync("git", ["-C", PATCH_DIR, "init", "-q", "-b", "main"]);
   execFileSync("git", ["-C", PATCH_DIR, "config", "user.email", "t@t"]);
   execFileSync("git", ["-C", PATCH_DIR, "config", "user.name", "T"]);
   const PAD = Array.from({ length: 3000 }, (_, i) => `// filler ${i} ${"x".repeat(100)}`).join("\n") + "\n";
+  const PAD_MED = Array.from({ length: 2100 }, (_, i) => `// filler ${i} ${"y".repeat(90)}`).join("\n") + "\n";
   fs.writeFileSync(path.join(PATCH_DIR, "big.rs"), `${PAD}pub fn answer() -> u32 { 41 }\n`);
+  fs.writeFileSync(path.join(PATCH_DIR, "medium.rs"), `${PAD_MED}pub fn medium() -> u32 { 1 }\n`);
   fs.writeFileSync(path.join(PATCH_DIR, "small.rs"), "pub fn small() -> u32 { 1 }\n");
   execFileSync("git", ["-C", PATCH_DIR, "add", "-A"]);
   execFileSync("git", ["-C", PATCH_DIR, "commit", "-qm", "base"]);
   fs.writeFileSync(path.join(PATCH_DIR, "big.rs"), `${PAD}pub fn answer() -> u32 { 42 }\n`);
+  fs.writeFileSync(path.join(PATCH_DIR, "medium.rs"), `${PAD_MED}pub fn medium() -> u32 { 2 }\n`);
   fs.writeFileSync(path.join(PATCH_DIR, "small.rs"), "pub fn small() -> u32 { 2 }\n");
-  check(fs.statSync(path.join(PATCH_DIR, "big.rs")).size > 300_000, "R2: fixture ready — big.rs is past CONTENT_LIMIT");
+  const capSizes = {
+    big: fs.statSync(path.join(PATCH_DIR, "big.rs")).size,
+    medium: fs.statSync(path.join(PATCH_DIR, "medium.rs")).size,
+    small: fs.statSync(path.join(PATCH_DIR, "small.rs")).size,
+  };
+  check(capSizes.big > 300_000 && capSizes.medium > 200_000 && capSizes.medium < 300_000 && capSizes.small < 10_000,
+    `R2: fixture ready — big ${capSizes.big} B, medium ${capSizes.medium} B, small ${capSizes.small} B`);
   check(await switchWorkspace(PATCH_DIR), "R2: workspace switched to the over-cap repo");
   const capState = JSON.parse(await evalJs(`JSON.stringify((() => {
     const list = __DA.diffData?.files ?? [];
     const b = list.find((x) => x.path === "big.rs");
+    const m = list.find((x) => x.path === "medium.rs");
     const s = list.find((x) => x.path === "small.rs");
     return {
       bigContent: !!b && (typeof b.before === "string" || typeof b.after === "string"),
       bigPatch: b?.patch?.length ?? 0,
+      mediumContent: !!m && (typeof m.before === "string" || typeof m.after === "string"),
       smallContent: typeof s?.after === "string",
     };
   })())`));
   check(capState.bigContent === false && capState.bigPatch > 0,
     `R2: big.rs travels as a patch only (patch ${capState.bigPatch} B, content ${capState.bigContent})`);
-  check(capState.smallContent === true, "R2: small.rs travels with full content");
+  check(capState.mediumContent === true && capState.smallContent === true,
+    "R2: medium.rs and small.rs travel with full content");
 
   // The prediction that FAILED before the fix: pierre rendered big.rs plain
   // forever. Wait for the condition, never a timer.
@@ -1725,6 +1738,25 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
     `R2: the changed row carries the EXACT text (${JSON.stringify((bigHl.changed ?? "").slice(0, 40))})`);
   check(bigHl.deleted === "pub fn answer() -> u32 { 41 }",
     `R2: the deleted row carries the OLD text (${JSON.stringify((bigHl.deleted ?? "").slice(0, 40))})`);
+
+  // medium.rs: content PRESENT, only the UI's whole-file budget says no —
+  // the main.js case Damian hit (236 KB, 5.4k lines).
+  await expandFile("medium.rs");
+  await waitForExpr(`(() => {
+    const e = [...__DA.rendered.values()].find((x) => x.path === "medium.rs");
+    const sr = e?.body?.querySelector("diffs-container")?.shadowRoot;
+    return !!sr && [...sr.querySelectorAll("[data-line][data-hl]")].length > 0;
+  })()`, 20000);
+  const medHl = await evalJs(`(() => {
+    const e = [...__DA.rendered.values()].find((x) => x.path === "medium.rs");
+    const rows = [...e.body.querySelector("diffs-container").shadowRoot.querySelectorAll("[data-line]")].filter((r) => !r.querySelector("[data-line]"));
+    const add = rows.find((r) => r.dataset.lineType === "change-addition" && (r.textContent ?? "").includes("medium() -> u32"));
+    return { rowsPath: e._hlCache?.mode === "rows", hlN: rows.filter((r) => r.dataset.hl).length, changed: add?.textContent ?? null };
+  })()`);
+  check(medHl.rowsPath === true, "R2: medium.rs (content present, past the UI cap) colors through the ROWS path");
+  check(medHl.hlN > 0, `R2: medium.rs gets COLORIZED (${medHl.hlN} rows)`);
+  check(medHl.changed === "pub fn medium() -> u32 { 2 }",
+    `R2: medium.rs' changed row carries the EXACT text (${JSON.stringify((medHl.changed ?? "").slice(0, 40))})`);
 
   await expandFile("small.rs");
   await waitForExpr(`(() => {
