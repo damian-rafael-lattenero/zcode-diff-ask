@@ -2433,11 +2433,14 @@ function renderFragUI(entry) {
     });
     diagSel(`fragUI THROW ${err.message} ⟵ ${String(err.stack ?? "").split("\n").slice(1, 3).join(" ;; ").slice(0, 200)} ;; ${JSON.stringify(dump).slice(0, 160)}`);
   }
+  syncOverlayScroll(entry);
 }
 
 function renderFragRows(entry, layer, frags) {
   const crows = contentRowsOf(entry);
-  const bodyRect = entry.body.getBoundingClientRect();
+  // CONTENT space of the code scroller: the layer is translated by the same
+  // offset on scroll, so stripes ride with the text (see overlayBaseRect).
+  const bodyRect = overlayBaseRect(entry);
   const frag = document.createDocumentFragment();
   for (const f of frags) {
     for (let i = f.firstRowIdx; i <= f.lastRowIdx; i++) {
@@ -2507,6 +2510,41 @@ function wcAddDot(frag, row, a, b, bodyRect, cls) {
   } catch { /* skip */ }
 }
 
+// ---- overlay scroll: our layers live in light DOM anchored to .file-body,
+// but the rows scroll horizontally inside Pierre's shadow-DOM [data-code]
+// (overflow: scroll; the panel sets no overflow option). Scrolling that inner
+// element moves the words and leaves the boxes behind (bug 08/12: "the green/
+// red rectangle that surrounds the words should be fixed"). We paint in the
+// scroller's CONTENT space (rects measured against a base shifted by its
+// offsets) and translate the layer by the same offsets on every scroll, so
+// the boxes ride with their words at any scroll position.
+function codeScrollerOf(entry) {
+  const sr = entry.body.querySelector("diffs-container")?.shadowRoot;
+  const content = sr?.querySelector("[data-content]");
+  return content?.closest("[data-code]") ?? sr?.querySelector("[data-code]") ?? null;
+}
+
+// bodyRect minus the scroller's scroll: subtracting it from a client rect
+// yields CONTENT coordinates of the code viewport.
+function overlayBaseRect(entry) {
+  const r = entry.body.getBoundingClientRect();
+  const sc = codeScrollerOf(entry);
+  return { left: r.left - (sc?.scrollLeft ?? 0), top: r.top - (sc?.scrollTop ?? 0) };
+}
+
+function syncOverlayScroll(entry) {
+  const sc = codeScrollerOf(entry);
+  const x = sc?.scrollLeft ?? 0;
+  const y = sc?.scrollTop ?? 0;
+  for (const layer of [entry.body.querySelector(".wc-layer"), entry.body.querySelector(".frag-layer")]) {
+    if (layer) layer.style.transform = x || y ? `translate(${-x}px, ${-y}px)` : "";
+  }
+  if (!sc || entry._overScrollEl === sc) return;
+  entry._overScrollEl = sc;
+  entry._overScrollFn = () => syncOverlayScroll(entry);
+  sc.addEventListener("scroll", entry._overScrollFn, { passive: true });
+}
+
 // ---- shim box: inline word-level change highlight (spec: a whole red/green line keeps
 // its base background; rows with just a few changed words get those words marked with a
 // more visible red/green box) ----
@@ -2540,7 +2578,9 @@ function markChangedWords(entry) {
   // Edit mode is a pure editing view (spec), it draws no overlay at all.
   if (entry.edit) return;
   const rows = contentRowsOf(entry);
-  const bodyRect = entry.body.getBoundingClientRect();
+  // CONTENT space of the code scroller (see overlayBaseRect): the boxes are
+  // placed as if the scroller were at 0 and the layer is translated on scroll.
+  const bodyRect = overlayBaseRect(entry);
   let layer = entry.body.querySelector(".wc-layer");
   if (!rows.length) { layer?.remove(); entry._wcSig = null; return; }
   // Idempotent signature: line count + total length of changed row text + host height. Height is key:
@@ -2600,6 +2640,9 @@ function markChangedWords(entry) {
     if (g) layer.style.setProperty("--wc-green", g);
     if (d) layer.style.setProperty("--wc-red", d);
   }
+  // Sync even on the idempotent path: the scroller (or its scroll position)
+  // may have changed since the marks were painted.
+  syncOverlayScroll(entry);
   if (entry._wcSig === sig && layer && layer.childElementCount > 0) return;
   entry._wcSig = sig;
   if (!layer) {
@@ -2630,6 +2673,7 @@ function markChangedWords(entry) {
   }
   layer.textContent = "";
   layer.appendChild(frag);
+  syncOverlayScroll(entry);
 }
 
 // (The inline strikethroughs of 0.9.8 and the hover bubble were REMOVED in

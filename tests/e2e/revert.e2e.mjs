@@ -1157,6 +1157,62 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
   check(mods.delBg.includes("0.42") && mods.addBg.includes("0.42"),
     `readable programmatic fill (relative oklch, alpha 0.42): del=${JSON.stringify(mods.delBg.slice(0, 40))} add=${JSON.stringify(mods.addBg.slice(0, 40))}`);
   check(mods.strikes === 0, "no inline strikethroughs and no version mix on a single row");
+//   // 0.23.1: the word boxes ride with the code's HORIZONTAL scroll. Pierre
+//   // scrolls [data-code] (overflow: scroll, the panel sets no overflow option)
+//   // while our layer is light DOM anchored to .file-body: without the sync the
+//   // words move and the boxes stay put. The fixture lines are short, so the
+//   // viewport is narrowed here — same mechanics, deterministic.
+  const wcScroll = await evalJs(`(async () => {
+    const raf = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const e = [...__DA.rendered.values()].find((x) => x.path === ${JSON.stringify(PARSER_PY)});
+    const host = e.body.querySelector("diffs-container");
+    const sc = host.shadowRoot.querySelector("[data-code]");
+    const row = [...host.shadowRoot.querySelectorAll("[data-line]")].find((r) => (r.textContent ?? "").includes("alpha (tokens)"));
+    const wordRect = (needle) => {
+      const w = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+      while (w.nextNode()) {
+        const t = w.currentNode.textContent ?? "";
+        const at = t.indexOf(needle);
+        if (at < 0) continue;
+        const r = document.createRange();
+        r.setStart(w.currentNode, at);
+        r.setEnd(w.currentNode, at + needle.length);
+        return r.getBoundingClientRect();
+      }
+      return null;
+    };
+    const boxRect = () => {
+      const rr = row.getBoundingClientRect();
+      return [...e.body.querySelectorAll(".wc-layer .wc-add")].map((b) => b.getBoundingClientRect())
+        .find((b) => b.top >= rr.top - 2 && b.bottom <= rr.bottom + 2) ?? null;
+    };
+    const snap = () => ({
+      row: row.getBoundingClientRect().left,
+      word: wordRect("tokens")?.left ?? null,
+      box: boxRect()?.left ?? null,
+      tr: e.body.querySelector(".wc-layer").style.transform,
+    });
+    const before = snap();
+    sc.style.width = "260px";
+    await raf();
+    sc.scrollLeft = 200;
+    await raf();
+    const after = snap();
+    const applied = sc.scrollLeft;
+    const maxScroll = sc.scrollWidth - sc.clientWidth;
+    sc.scrollLeft = 0;
+    sc.style.width = "";
+    await raf();
+    return { before, after, applied, maxScroll };
+  })()`);
+  check(wcScroll.maxScroll > 0 && wcScroll.applied > 0,
+    `the code viewport really scrolls horizontally (viewport narrowed: applied=${wcScroll.applied} of ${wcScroll.maxScroll})`);
+  check(Math.abs((wcScroll.after.box - wcScroll.before.box) - (wcScroll.after.row - wcScroll.before.row)) <= 1,
+    `the word box moves EXACTLY as much as its row (box ${wcScroll.before.box.toFixed(1)}→${wcScroll.after.box.toFixed(1)}, row ${wcScroll.before.row.toFixed(1)}→${wcScroll.after.row.toFixed(1)})`);
+  check(Math.abs((wcScroll.after.box - wcScroll.after.word) - (wcScroll.before.box - wcScroll.before.word)) <= 1,
+    `the box stays glued to its word at the scrolled position (Δ box↔word ${(wcScroll.after.box - wcScroll.after.word).toFixed(1)}px vs ${(wcScroll.before.box - wcScroll.before.word).toFixed(1)}px)`);
+  check(wcScroll.after.tr === `translate(${-wcScroll.applied}px, 0px)`,
+    `the overlay layer carries the scroller offset (${JSON.stringify(wcScroll.after.tr)})`);
 //   // toolbar order (spec Damian 28/10): ↩file · ＋ · ✏️ · ? · ↩multiline
 //   // 0.18.0: 📋 copy (the full path) rides first, right after the path text.
   const btnOrder = await evalJs(`(() => {

@@ -243,6 +243,14 @@ shadow's rows. It almost never writes pierre's DOM — the only exception is
 `hlColorize` (§7) which replaces a row's content with colored tokens.
 Everything else (boxes, stripes, space dots) lives in overlays.
 
+**Overlays and the code scroll (0.23.1)**: Pierre's rows scroll horizontally
+inside the shadow-DOM `[data-code]` (`overflow: scroll`; the panel sets no
+overflow option), while `wc-layer` / `frag-layer` are light-DOM boxes anchored
+to `.file-body`. The layers therefore paint in the scroller's CONTENT space
+(`overlayBaseRect`: the body rect shifted by `scrollLeft`/`scrollTop`) and
+`syncOverlayScroll` translates each layer by the same offset on every `scroll`
+event — a word box and its word share one trajectory at any scroll position.
+
 **Loading (0.11.0)**: navigation paints a skeleton shell within a frame
 (`paintPendingView`: modebar + shimmer file sections) and the clicked
 row/tab spins; the top `#loadbar` runs while ANY bridge read/tool call is in
