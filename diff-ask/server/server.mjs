@@ -28,7 +28,7 @@ import readline from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import zlib from "node:zlib";
 import { foldTurnEvent, reopenWindows, sliceByWindow, TURN_OPEN_MAX_MS, PROMPT_MAX, REPLY_MAX, TURN_LANES_CAP } from "./turn-fold.mjs";
-import { appTurnFiles, appTurnRecords } from "./app-store.mjs";
+import { appTurnFiles, appTurnRecords, artifactsRoot } from "./app-store.mjs";
 import { catBatchShow } from "./git-batch.mjs";
 import { createReviewStore, reviewSigOf, statSig } from "./review-store.mjs";
 
@@ -1310,8 +1310,40 @@ async function finalizeWindow(t, { interrupted }) {
   return rec;
 }
 
+// App checkpoints are the LIVE TURN's content source: every tool write lands
+// one artifact under the app's artifacts root (every session, subagents
+// included). Watching that root is what makes the turn view reactive by
+// itself — notably the "Δ since review" chip, which is a comparison against a
+// checkpoint: the workspace watcher never sees a checkpoint of a file outside
+// the workspace, and when a write is inside it the checkpoint can land AFTER
+// the fs event, so the first refresh would read the old turn. Debounced (one
+// tool call can write more than one artifact): ONE re-read per burst.
+let appWatcher = null;
+let appNotifyTimer = null;
+function ensureAppWatcher() {
+  if (appWatcher) return;
+  const root = artifactsRoot();
+  if (!fs.existsSync(root)) return; // fresh install: retried on the next read
+  try {
+    appWatcher = fs.watch(root, { recursive: true }, (_evt, file) => {
+      if (!file || !String(file).endsWith(".json")) return; // WAL/temp noise
+      clearTimeout(appNotifyTimer);
+      appNotifyTimer = setTimeout(() => {
+        appNotifyTimer = null;
+        for (const uri of subs) sendNotification("notifications/resources/updated", { uri });
+      }, 250);
+      appNotifyTimer.unref?.();
+    });
+    appWatcher.on("error", () => { appWatcher?.close(); appWatcher = null; });
+    appWatcher.unref?.();
+  } catch {
+    /* no artifacts dir / unsupported recursive watch: reads still refresh on events */
+  }
+}
+
 let inboxWatcher = null;
 function ensureInboxWatcher() {
+  ensureAppWatcher(); // the dir may appear after boot (first turn of a session)
   if (inboxWatcher) return;
   try {
     fs.mkdirSync(DA_STATE_DIR, { recursive: true });

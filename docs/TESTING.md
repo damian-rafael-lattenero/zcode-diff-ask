@@ -51,6 +51,12 @@ while the per-file read is the SECOND write), the identity the panel's
 content cache and section reuse now key on. The e2e's section X asserts every
 deferred file carries a `contentRev`.
 
+0.22.2 proves the reactivity the owner asked for: section X writes a NEW
+checkpoint inside the open turn's window (an Edit turning THREE into FOUR)
+and waits for the panel's payload to move to `contentRev: "w:2"` with NO
+refresh call — the app-artifacts watcher is the only event that can have
+repainted it.
+
 ## Why this shape
 
 - **The pure logic does not know a browser exists.** All the revert algebra

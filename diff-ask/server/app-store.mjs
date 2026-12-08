@@ -31,7 +31,7 @@ const MEMO_MAX = 64; // turns whose artifacts stay parsed
 // The store's location (shared with tools/turns.mjs — the same env law).
 export const dbPath = () =>
   process.env.ZCODE_DIFF_ASK_APP_DB || path.join(os.homedir(), ".zcode", "cli", "db", "db.sqlite");
-const artifactsRoot = () =>
+export const artifactsRoot = () =>
   process.env.ZCODE_DIFF_ASK_APP_ARTIFACTS || path.join(os.homedir(), ".zcode", "cli", "artifacts");
 // The app's own folder name for a session.
 const sanitizeSegment = (value) => value.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120) || "unknown";

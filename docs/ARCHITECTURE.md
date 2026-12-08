@@ -154,6 +154,16 @@ served the pre-edit payload — checked box, no delta, even a forced ⟳ reading
 the lie — until an unrelated event moved. Two spawns per read buy the
 guarantee that a cache hit is the tree's current truth.
 
+**The live turn has its own event (0.22.2)**: the app artifacts root
+(`~/.zcode/cli/artifacts`, one JSON per workspace checkpoint) is watched
+recursively, debounced 250 ms, and every artifact write notifies the
+subscribers. The workspace watcher cannot be that event: a checkpoint's
+content is the app's, not the tree's, and even for a workspace write the
+checkpoint can land AFTER the fs event — the first re-read then saw the old
+turn, so the reviewed box stayed checked and the Δ chip never appeared until
+a manual ⟳. This is what makes the turn view (and the Δ) reactive by itself,
+for files outside the workspace too.
+
 **Tools**: `get_diff` (opens the panel), `list_commits`,
 `get_commit_diff`, `list_turns`/`get_turn_diff`, `delete_turn`/`clear_turns`,
 `set_workspace` (switch repo: re-validates, re-arms the watchers),

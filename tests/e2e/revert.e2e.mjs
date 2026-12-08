@@ -2212,6 +2212,17 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
     })()`), 8000);
     check(bodyX?.before === "const two = 2;\nconst three = 3;\n" && bodyX?.after === "const two = 2;\nconst THREE = 3;\n",
       `X: the Edit shows the before and the AFTER rebuilt on expand (${JSON.stringify([bodyX?.before, bodyX?.after])})`);
+    // 0.22.2: a checkpoint written while THIS view is open must repaint the
+    // turn by itself — the artifacts watcher is the event (the workspace
+    // watcher cannot see a checkpoint's content, and a checkpoint can land
+    // after the write's fs event). No refresh call in this block.
+    fs.writeFileSync(xTwo, "const two = 2;\nconst FOUR = 4;\n");
+    appStore.checkpoint(xSid, t0x + 2500, "Edit", [edited(xTwo, "const two = 2;\nconst THREE = 3;\n", "const two = 2;\nconst FOUR = 4;\n")]);
+    const liveRev = await waitForExpr(`(() => {
+      const f = (__DA.diffData?.files ?? []).find((x) => x.path === ${JSON.stringify(rel("two.ts"))});
+      return f?.contentRev === "w:2" ? { rev: f.contentRev, added: f.added, deleted: f.deleted } : null;
+    })()`, 10000);
+    check(!!liveRev, `X: a checkpoint repaints the turn by itself — no reload button (${JSON.stringify(liveRev)})`);
     check((await evalJs(`__DA.fileContents.size`)) >= 1, "X: the content stayed cached per turn+file");
     check(/2 files/.test(viewX.heads.join(" | ")) && !/commit|dirty|noise/.test(viewX.heads.join(" | ")),
       `X: the repo header counts files, not commits or dirty ones (${JSON.stringify(viewX.heads)})`);
