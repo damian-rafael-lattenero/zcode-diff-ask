@@ -96,14 +96,29 @@ button.ghost { background: transparent; }
   border: 1px solid var(--border);
   border-radius: 8px;
   margin-bottom: 12px;
-  overflow: hidden;
+  /* clip, NOT hidden: a sticky file header only sticks to the scrollport
+     when no ancestor is a scroll container, and `overflow: hidden` is one
+     (it can be scrolled programmatically). `clip` still rounds the corners
+     and clips exactly like hidden, without creating a scroller. */
+  overflow: clip;
 }
+/* The file title + its commands (✔ reviewed, Δ, 📋 path, ↩/✏️, ＋) stay
+   FROZEN under the toolbar while that file is in view — until the next file
+   pushes them out. `top` is the toolbar's stuck height, measured by
+   trackToolbar() into --da-file-head-top (the toolbar height varies by mode).
+   The opaque card background hides the rows scrolling beneath; z-index 10
+   keeps it above the row overlays (4-7) and under the composer (14) and the
+   toolbar (20). */
 .file-head {
+  position: sticky;
+  top: var(--da-file-head-top, 0px);
+  z-index: 10;
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 6px 10px;
   border-bottom: 1px solid var(--border);
+  background: var(--card);
   cursor: pointer;
   user-select: none;
 }

@@ -710,6 +710,69 @@ try {
 await mouse.move(500, 900);
 await quiesce();
 console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih: innerHeight, dpr: devicePixelRatio, pm: window.__pm, scrollY: document.getElementById("root").scrollTop})`)));
+  // ============ A0. frozen file headers ============
+  // The title + its commands (✔ 📋 ↩ ＋) stay pinned under the toolbar while
+  // their file is in view, are pushed out by the next file, and cover the
+  // rows scrolling beneath. Real layout and real scroll: the assertions are
+  // rects in the page, never CSS text.
+  // Open the fixture files (small diffs, no 3.8MB generated bundles) so the
+  // pair is chosen on REAL heights: a born-collapsed section is a 38px title
+  // (it can neither pin nor push).
+  const order = await evalJs(`[...document.getElementById("root").querySelectorAll(":scope > .file")].map((s) => [...__DA.rendered.entries()].find(([, e]) => e.section === s)?.[0] ?? null).filter((p) => p && p.startsWith("tests/diffs/"))`);
+  for (const p of order) await expandFile(p);
+  const sticky = await evalJs(`(async () => {
+    const root = document.getElementById("root");
+    const tb = document.querySelector(".toolbar");
+    const headOf = (s) => s.querySelector(":scope > .file-head");
+    const frame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const topOf = (el) => el.getBoundingClientRect().top - root.getBoundingClientRect().top + root.scrollTop;
+    const scrollTo = async (sec, dy) => { root.scrollTop = topOf(sec) + dy; await frame(); };
+    const files = [...root.querySelectorAll(":scope > .file")];
+    // A pair A→B where A is tall enough to pin at two scroll offsets and the
+    // tail BELOW B can scroll far enough to bring B's title to the toolbar
+    // line (a short last file physically cannot pin: the document ends first).
+    let i = -1;
+    for (let k = 0; k + 1 < files.length; k++) {
+      const tail = root.scrollHeight - topOf(files[k + 1]);
+      if (files[k].offsetHeight > 500 && tail > root.clientHeight + 200) { i = k; break; }
+    }
+    const out = { picked: i, n: files.length, varTop: getComputedStyle(root).getPropertyValue("--da-file-head-top").trim() };
+    if (i < 0) return out;
+    const secA = files[i], secB = files[i + 1];
+    out.toolbarH = tb.getBoundingClientRect().height;
+    await scrollTo(secA, 120);
+    const h1 = headOf(secA).getBoundingClientRect();
+    const tb1 = tb.getBoundingClientRect();
+    const at = document.elementFromPoint(h1.left + 30, h1.top + 8);
+    out.pin = { top: h1.top, toolbarBottom: tb1.bottom, covered: Boolean(at?.closest?.(".file-head")) };
+    await scrollTo(secA, 260);
+    out.pin2 = headOf(secA).getBoundingClientRect().top;
+    await scrollTo(secB, 40);
+    const tb2 = tb.getBoundingClientRect();
+    out.handoff = {
+      aBottom: headOf(secA).getBoundingClientRect().bottom,
+      bTop: headOf(secB).getBoundingClientRect().top,
+      toolbarBottom: tb2.bottom,
+      rootTop: root.getBoundingClientRect().top,
+    };
+    return out;
+  })()`);
+  const near = (a, b, tol = 1.5) => Math.abs(a - b) <= tol;
+  check(sticky.picked >= 0, `a tall file followed by a scrollable tail exists (${sticky.picked}/${sticky.n})`);
+  if (sticky.picked >= 0) {
+    check(near(Number.parseFloat(sticky.varTop), sticky.toolbarH - 10),
+      `the pinned offset is measured from the live toolbar (--da-file-head-top ${sticky.varTop}, toolbar ${sticky.toolbarH})`);
+    check(near(sticky.pin.top, sticky.pin.toolbarBottom),
+      `the file title sticks at the toolbar's bottom (head ${sticky.pin.top.toFixed(2)} · toolbar ${sticky.pin.toolbarBottom.toFixed(2)})`);
+    check(sticky.pin.covered, "the pinned title covers the rows scrolling beneath it");
+    check(near(sticky.pin2, sticky.pin.top),
+      `the title stays frozen while scrolling inside its file (${sticky.pin.top.toFixed(2)} → ${sticky.pin2.toFixed(2)})`);
+    check(near(sticky.handoff.bTop, sticky.handoff.toolbarBottom),
+      `the next file's title takes the pinned slot (head ${sticky.handoff.bTop.toFixed(2)} · toolbar ${sticky.handoff.toolbarBottom.toFixed(2)})`);
+    check(sticky.handoff.aBottom <= sticky.handoff.rootTop + 1,
+      `the previous title leaves with its file (A bottom ${sticky.handoff.aBottom.toFixed(2)} · root top ${sticky.handoff.rootTop.toFixed(2)})`);
+    await shot("00-frozen-file-head.png");
+  }
   // ============ A. doble-click en la palabra cambiada "singular" ============
   await expandFile(NOTES);
   const paintA = await fencedPaint({

@@ -4141,6 +4141,26 @@ function renderModebar(root) {
   root.appendChild(modebar);
 }
 
+// ---- frozen file headers: the title stays under the toolbar while in view ----
+// .file-head sticks at the toolbar's visible bottom (panel.css). The toolbar
+// sticks at top:-10px — its own offset hides #root's top padding — and its
+// height changes with the mode, so MEASURE it on every size change: the
+// ResizeObserver is the event (no polling, no hard-coded height).
+let toolbarHeightRO = null;
+function trackToolbar(toolbar) {
+  const root = document.getElementById("root");
+  const publish = () => {
+    // Fractional on purpose: the toolbar's height is line-height-driven
+    // (85.23px), and a rounded value leaves a sub-pixel gap or overlap.
+    const top = Math.max(0, toolbar.getBoundingClientRect().height - 10);
+    root.style.setProperty("--da-file-head-top", `${top}px`);
+  };
+  publish();
+  toolbarHeightRO?.disconnect();
+  toolbarHeightRO = new ResizeObserver(publish);
+  toolbarHeightRO.observe(toolbar);
+}
+
 // The repo tab with NO repo chosen (yet): an explicit picker prompt — NOT a
 // diff of whatever repo the session happens to live in (spec 22/11).
 function renderRepoPickerPrompt() {
@@ -4414,6 +4434,7 @@ function renderAll() {
   });
   toolbar.appendChild(header);
   root.appendChild(toolbar);
+  trackToolbar(toolbar);
 
 
   const hint = document.createElement("div");
@@ -4626,6 +4647,7 @@ function renderCommits() {
   });
   toolbar.appendChild(bar);
   root.appendChild(toolbar);
+  trackToolbar(toolbar);
 
   if (!commitsState.list.length) {
     if (commitsLoading) return paintListSkeleton(root, "commits");
@@ -4791,6 +4813,7 @@ function renderTurns() {
   bar.append(count, clear);
   toolbar.appendChild(bar);
   root.appendChild(toolbar);
+  trackToolbar(toolbar);
 
   if (!turnsState.list.length) {
     if (turnsLoading) return paintListSkeleton(root, "turns");
@@ -5044,6 +5067,7 @@ function paintPendingView(label) {
   head.querySelector(".pend-label").textContent = label;
   toolbar.appendChild(head);
   root.appendChild(toolbar);
+  trackToolbar(toolbar);
   for (let i = 0; i < 8; i++) root.appendChild(skFileSection());
   root.scrollTop = 0;
 }
