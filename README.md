@@ -71,6 +71,8 @@ In-depth docs:
 | **Δ since you reviewed** (0.22.0): a file that changed after its review shows an amber chip and, ABOVE the main diff, a compact mini-diff of ONLY reviewed→current — its own read-only block, so the main diff keeps one meaning (vs HEAD). Re-checking the box drops the delta. The reviewed text is snapshotted in `~/.zcode/diff-ask/reviewed-snapshots/` (one per file, capped, LRU; the mark never depends on it) | `review-store.mjs` snapshots + `diff://review` (server) + `hydrateSinceReview` (panel) |
 | **Δ always renders** (0.22.1): the deferred text carries a content revision (app write count, blob commit, disk stat), so the panel's per-file cache can never serve pre-change text to the delta; and a reviewed file the payload budget left without `after` gets its current text from the server (`reviewAfter`) instead of losing the chip | `contentRev` (turn payload) + `reviewAfter` (annotation) + `deltaCurrentText` (panel) |
 | **Δ appears by itself** (0.22.2): the server watches the app's checkpoint artifacts, so a tool write repaints the live turn — chip and mini-diff included — with no ⟳. It also closes the checkpoint-vs-fs-event race (a checkpoint can land after the workspace event) and covers files outside the workspace | `ensureAppWatcher` (server) + the existing turn refresh |
+| **Patch-only files still get colors** (0.23.0): the server caps whole-file content, so an over-cap file travels as a `-U10` patch and pierre renders rows without source text — colors now come FROM those rows (per hunk and side), so a big file paints exactly like a small one of the same language | `hl-patch.js` + `hlColorizePatch` (panel) |
+| **A trigger during a read gets its own read** (0.23.0): a refresh request that lands while a same-target read is in flight queues ONE trailing read instead of coalescing into a read that started before it — the fork's end-of-turn file click can no longer be swallowed by a read that left before the focus was parked | `refresh` trailing read (panel) |
 | Revert per line (right rail), per selection, per file | `revertLines` (lib) |
 | **Surgical brush**: paint chars/words, coexistence by chars, Enter, cumulative brush without popups | `revertFrags` + `surgeryLine`/`restoreOldWords` (lib) |
 | ✏️ live editing (autosave 900ms, ⌘Z, ↩ discard, agent wins) | pierre's Editor + `write_file` |
@@ -128,12 +130,12 @@ Key decisions (summary; the detail with the why in
 
 | Level | What | Count | Time |
 |---|---|---|---|
-| Unit | pure lib.js + MCP server (with real git repos in tmp) | 248 | **~20 s** |
+| Unit | pure lib.js + MCP server (with real git repos in tmp) | 255 | **~20 s** |
 | Integration | lib → `write_file` → `git diff` closes the circuit in a real tmp repo | (inside unit) | — |
-| E2E | real Chromium + CDP, **real mouse and keyboard**, real dist panel + real server, every revert verified with git | 255 checks | **~2 min** (the mega-commit section adds the render of 600 sections) |
+| E2E | real Chromium + CDP, **real mouse and keyboard**, real dist panel + real server, every revert verified with git | 264 checks | **~2 min** (the mega-commit section adds the render of 600 sections) |
 
 ```bash
-npm test          # 248 unit + integration (~20 s)
+npm test          # 255 unit + integration (~20 s)
 npm run test:e2e  # full rig with a real mouse (~2 min)
 ```
 

@@ -913,13 +913,34 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
     })()`)));
   }
   check(loc && !loc.error, "I can locate the new line of the /delta route", loc?.error ?? "");
-  const jx = (loc.left + loc.right) / 2;
+  let jx = (loc.left + loc.right) / 2;
 //   // aiming diagnostic: which row is under the point BEFORE the gesture and
 //   // after the double-click's first click? (if the panel moved, it shows here)
-  const jRowBefore = await evalJs(`__E2E.rowAt(${JSON.stringify(SERVER_TS)}, ${jx}, ${loc.y})`);
-  await dblclick(jx, loc.y);
-  const jRowAfter = await evalJs(`__E2E.rowAt(${JSON.stringify(SERVER_TS)}, ${jx}, ${loc.y})`);
-  const jSel = await evalJs("String(getSelection())");
+  let jRowBefore = await evalJs(`__E2E.rowAt(${JSON.stringify(SERVER_TS)}, ${jx}, ${loc.y})`);
+  let jRowAfter = null;
+  let jSel = "";
+  let jTick = await evalJs("__DA.renderTick");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await dblclick(jx, loc.y);
+    jRowAfter = await evalJs(`__E2E.rowAt(${JSON.stringify(SERVER_TS)}, ${jx}, ${loc.y})`);
+    jSel = await evalJs("String(getSelection())");
+    // The paint lands through the selectionchange timer. A render that lands
+    // INSIDE the two clicks replaces the row node and Chromium drops the
+    // dblclick (no selection at all): re-locate on the NEW render and repeat
+    // the gesture once. A paint that lands is accepted even if the tick moved
+    // — a blind retry would double-paint.
+    const painted = await until(async () => ((await evalJs(`__E2E.frags(${JSON.stringify(SERVER_TS)})`)).length >= 1), attempt ? 5000 : 1200);
+    const movedTo = await evalJs("__DA.renderTick");
+    if (painted || movedTo === jTick) break;
+    console.error(`    fence retry J /delta: no paint, render moved (tick ${jTick} → ${movedTo})`);
+    await evalJs("document.getSelection()?.removeAllRanges()");
+    await evalJs(`__DA.fragSel.delete(${JSON.stringify(SERVER_TS)})`);
+    loc = await freshLocate(`__E2E.locate(${JSON.stringify(SERVER_TS)}, "/delta", "change-addition")`, "J /delta retry");
+    if (!loc || loc.error) break;
+    jx = (loc.left + loc.right) / 2;
+    jRowBefore = await evalJs(`__E2E.rowAt(${JSON.stringify(SERVER_TS)}, ${jx}, ${loc.y})`);
+    jTick = movedTo;
+  }
   await waitPaint(SERVER_TS, 1);
   frags = await evalJs(`__E2E.frags(${JSON.stringify(SERVER_TS)})`);
   check(frags.length === 1 && frags[0].text === "delta",
@@ -1641,6 +1662,86 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
   check(await switchWorkspace(REPO), "R: vuelvo al workspace del fixture");
   try { fs.rmSync(MEGA_DIR, { recursive: true, force: true }); } catch {}
   await shot("17-mega-commit.png");
+
+  // ============ R2. past the content cap, colors still come (0.23.0) ============
+  // The server caps whole-file content (CONTENT_LIMIT 300 KB, the shared
+  // payload budget, MAX_CONTENT_FILES): an over-cap file travels as a -U10
+  // patch and pierre renders it without source text. Damian's report: most
+  // files colored, some of the SAME extension plain. The colors now come from
+  // the rows themselves, so big.rs paints exactly like small.rs.
+  const PATCH_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "da-e2e-patch-"));
+  execFileSync("git", ["-C", PATCH_DIR, "init", "-q", "-b", "main"]);
+  execFileSync("git", ["-C", PATCH_DIR, "config", "user.email", "t@t"]);
+  execFileSync("git", ["-C", PATCH_DIR, "config", "user.name", "T"]);
+  const PAD = Array.from({ length: 3000 }, (_, i) => `// filler ${i} ${"x".repeat(100)}`).join("\n") + "\n";
+  fs.writeFileSync(path.join(PATCH_DIR, "big.rs"), `${PAD}pub fn answer() -> u32 { 41 }\n`);
+  fs.writeFileSync(path.join(PATCH_DIR, "small.rs"), "pub fn small() -> u32 { 1 }\n");
+  execFileSync("git", ["-C", PATCH_DIR, "add", "-A"]);
+  execFileSync("git", ["-C", PATCH_DIR, "commit", "-qm", "base"]);
+  fs.writeFileSync(path.join(PATCH_DIR, "big.rs"), `${PAD}pub fn answer() -> u32 { 42 }\n`);
+  fs.writeFileSync(path.join(PATCH_DIR, "small.rs"), "pub fn small() -> u32 { 2 }\n");
+  check(fs.statSync(path.join(PATCH_DIR, "big.rs")).size > 300_000, "R2: fixture ready — big.rs is past CONTENT_LIMIT");
+  check(await switchWorkspace(PATCH_DIR), "R2: workspace switched to the over-cap repo");
+  const capState = JSON.parse(await evalJs(`JSON.stringify((() => {
+    const list = __DA.diffData?.files ?? [];
+    const b = list.find((x) => x.path === "big.rs");
+    const s = list.find((x) => x.path === "small.rs");
+    return {
+      bigContent: !!b && (typeof b.before === "string" || typeof b.after === "string"),
+      bigPatch: b?.patch?.length ?? 0,
+      smallContent: typeof s?.after === "string",
+    };
+  })())`));
+  check(capState.bigContent === false && capState.bigPatch > 0,
+    `R2: big.rs travels as a patch only (patch ${capState.bigPatch} B, content ${capState.bigContent})`);
+  check(capState.smallContent === true, "R2: small.rs travels with full content");
+
+  // The prediction that FAILED before the fix: pierre rendered big.rs plain
+  // forever. Wait for the condition, never a timer.
+  await expandFile("big.rs");
+  await waitForExpr(`(() => {
+    const e = [...__DA.rendered.values()].find((x) => x.path === "big.rs");
+    const sr = e?.body?.querySelector("diffs-container")?.shadowRoot;
+    return !!sr && [...sr.querySelectorAll("[data-line][data-hl]")].length > 0;
+  })()`, 20000);
+  const bigHl = await evalJs(`(() => {
+    const e = [...__DA.rendered.values()].find((x) => x.path === "big.rs");
+    const rows = [...e.body.querySelector("diffs-container").shadowRoot.querySelectorAll("[data-line]")].filter((r) => !r.querySelector("[data-line]"));
+    const add = rows.find((r) => r.dataset.lineType === "change-addition" && (r.textContent ?? "").includes("answer() -> u32"));
+    const del = rows.find((r) => r.dataset.lineType === "change-deletion" && (r.textContent ?? "").includes("answer() -> u32"));
+    return {
+      patchPath: String(e._hlCache?.key ?? "").startsWith("patch|"),
+      hlN: rows.filter((r) => r.dataset.hl).length,
+      total: rows.length,
+      changed: add?.textContent ?? null,
+      deleted: del?.textContent ?? null,
+      rust: (__DA_HL_READY?.langs?.() ?? []).includes("rust"),
+    };
+  })()`);
+  check(bigHl.patchPath === true, "R2: big.rs colored through the PATCH path (no before/after)");
+  check(bigHl.rust === true, "R2: the rust grammar was fetched on demand");
+  check(bigHl.hlN > 0, `R2: big.rs gets COLORIZED (${bigHl.hlN}/${bigHl.total} rows with dataset.hl)`);
+  check(bigHl.changed === "pub fn answer() -> u32 { 42 }",
+    `R2: the changed row carries the EXACT text (${JSON.stringify((bigHl.changed ?? "").slice(0, 40))})`);
+  check(bigHl.deleted === "pub fn answer() -> u32 { 41 }",
+    `R2: the deleted row carries the OLD text (${JSON.stringify((bigHl.deleted ?? "").slice(0, 40))})`);
+
+  await expandFile("small.rs");
+  await waitForExpr(`(() => {
+    const e = [...__DA.rendered.values()].find((x) => x.path === "small.rs");
+    const sr = e?.body?.querySelector("diffs-container")?.shadowRoot;
+    return !!sr && [...sr.querySelectorAll("[data-line][data-hl]")].length > 0;
+  })()`, 15000);
+  const smallHl = await evalJs(`(() => {
+    const e = [...__DA.rendered.values()].find((x) => x.path === "small.rs");
+    const rows = [...e.body.querySelector("diffs-container").shadowRoot.querySelectorAll("[data-line]")].filter((r) => !r.querySelector("[data-line]"));
+    return { fullPath: !String(e._hlCache?.key ?? "").startsWith("patch|"), hlN: rows.filter((r) => r.dataset.hl).length };
+  })()`);
+  check(smallHl.fullPath && smallHl.hlN > 0, "R2: the SAME extension colors through the full-content path too");
+  await shot("17b-patch-only-highlight.png");
+  check(await switchWorkspace(REPO), "R2: back to the fixture workspace");
+  fs.rmSync(PATCH_DIR, { recursive: true, force: true });
+
 
   // ============ S. dead workspace: warn + way out (0.9.24) ============
   // The repo can VANISH while the panel is open (deleted project/worktree).

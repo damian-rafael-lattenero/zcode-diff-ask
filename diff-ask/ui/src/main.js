@@ -30,6 +30,7 @@ import {
 } from "./lib.js";
 import { styleForLang, extOf, langCounts } from "./lang-icons.js";
 import { langIdOf as langIdOf_, isColorable } from "./lang-map.js";
+import { patchTokenRows } from "./hl-patch.js";
 
 const DIFF_URI = "diff://workspace";
 const app = new App({ name: "diff-ask", version: "0.1.0" }, {});
@@ -739,35 +740,97 @@ async function revertSelection(entry) {
 // paints in the anchors rAF (hunk expansion included) and when the
 // theme changes. The quote/selection still read textContent (untouched).
 const HL_THEME = () => (theme === "dark" ? "pierre-dark" : "pierre-light");
-// Above this size the highlighter (JS regex engine, whole file per side)
-// costs more than it gives: the file renders plain — content and diff are
-// unchanged, only the colors are skipped. Bytes AND lines: a 3.5k-line file
-// is ~200KB and its tokenization blocked the main thread for ~800 ms on the
-// click (measured 23/11, real shiki + TS grammar).
+// Whole-file tokenization (JS regex engine, one pass per side) is exact but
+// costs the file's size: ~200 KB / 3.5k lines blocked the main thread ~800 ms
+// (measured 23/11, real shiki + TS grammar). Past this budget the file is
+// painted from its ROWS instead (hlColorizeRows) — the rows on screen, the
+// same bounded path a patch-only entry uses.
 const HL_MAX_CHARS = 200_000;
 const HL_MAX_LINES = 1200;
 
-// A file within the highlight budget? (bytes AND lines, both sides).
+// The WHOLE-FILE path applies only when both sides fit the budget AND the
+// source is here at all (a patch-only entry has neither side).
 function hlAllowed(entry) {
   const f = entry.fileData;
   if (!f) return false;
+  if (typeof f.before !== "string" && typeof f.after !== "string") return false;
   if ((f.after?.length ?? 0) > HL_MAX_CHARS || (f.before?.length ?? 0) > HL_MAX_CHARS) return false;
   const lines = Math.max(entry.afterLines?.length ?? 0, entry.beforeLines?.length ?? 0);
   return lines <= HL_MAX_LINES;
 }
 
-function hlColorize(entry, lang) {
-  // IN EDIT MODE pierre's editor rules ALONE: its rows live re-rendering
-  // on every keystroke (with SPAN mirrors hanging off the host) and fileData.after goes STALE
-  // while editing — rewriting their innerHTML with tokens from the previous
-  // content corrupted the render (what you typed showed black/overwritten, report
-  // Damian 28/10). It was also the root of the old "duplicate edit".
-  if (entry.edit) return;
+// Paint ONE row with its token line. pierre's tokens live in SEVERAL sibling
+// spans and the gutter lives outside the row, so the WHOLE row is replaced —
+// writing only the first span left the original siblings behind = DUPLICATED
+// text ("kind: note: note", Damian's report in the app; the rig did not see it
+// because the assertions were substring-based). No span = nothing to paint.
+function paintHlRow(r, toks, themeName) {
+  if (!toks || !r.querySelector("span")) return;
+  r.innerHTML = toks
+    .map((tk) => (tk.color ? `<span style="color:${tk.color}">${esc(tk.content)}</span>` : esc(tk.content)))
+    .join("");
+  r.dataset.hl = themeName;
+}
+
+// ROW-SOURCED colors (0.23.0) — the one path used when the whole-file source
+// is absent or out of budget:
+//   · patch-only entries: the server caps whole-file content (CONTENT_LIMIT,
+//     the shared payload budget, MAX_CONTENT_FILES), so the -U10 patch is all
+//     the entry has;
+//   · large files: content is here, but over HL_MAX_CHARS/HL_MAX_LINES.
+// The rows pierre drew ARE the source: group them per hunk and side
+// (hl-patch.js) and paint the same way. The cost is the rows on screen, not
+// the size of the file — a 5k-line file with a 20-line diff tokenizes 20.
+function hlColorizeRows(entry, lang) {
+  const api = globalThis.__DA_HL_READY;
+  if (!api?.want?.(lang)) return;
+  const themeName = HL_THEME();
+  const content = shadowHostOf(entry)?.shadowRoot?.querySelector("[data-content]");
+  if (!content) return;
+  const rows = [];
+  const pending = [];
+  let chars = 0;
+  for (const r of content.children) {
+    if (!r.hasAttribute("data-line")) continue;
+    rows.push(r);
+    chars += (r.textContent ?? "").length;
+    if (r.dataset.hl !== themeName) pending.push(r);
+  }
+  if (!pending.length) return; // already painted for this theme
+  // The same budgets as the whole-file path, applied to what is on screen.
+  if (rows.length > HL_MAX_LINES || chars > HL_MAX_CHARS) return;
+  const f = entry.fileData;
+  const key = `rows|${themeName}|${f.patch?.length ?? -1}|${f.after?.length ?? -1}|${f.before?.length ?? -1}|${rows.length}|${chars}`;
+  if (entry._hlCache?.key !== key) {
+    const _t0 = performance.now();
+    const toks = patchTokenRows(
+      rows.map((r) => ({
+        type: r.dataset.lineType ?? "context",
+        index: parseInt(String(r.dataset.lineIndex ?? "").split(",")[0], 10),
+        text: r.textContent ?? "",
+      })),
+      (lines) => api.lines(lines.join("\n"), lang, themeName),
+    );
+    // No theme registered yet (the lib sets it on its first tokenization): do
+    // NOT cache the failure — a later pass retries once the theme lands.
+    if (!toks.size) return;
+    const pos = new Map(rows.map((r, i) => [r, i]));
+    entry._hlCache = { mode: "rows", key, toks, pos, ms: Math.round(performance.now() - _t0) };
+    window.__DA_LAST_HL = { path: entry.path, ms: entry._hlCache.ms, lines: rows.length, at: Date.now() };
+  }
+  const { toks, pos } = entry._hlCache;
+  entry._hlRuns = (entry._hlRuns ?? 0) + 1; // e2e rig telemetry (section O)
+  for (const r of pending) paintHlRow(r, toks.get(pos.get(r)), themeName);
+}
+
+// WHOLE-FILE colors: exact tokenization of both sides, only inside the budget.
+function hlColorizeFull(entry, lang) {
   const api = globalThis.__DA_HL_READY;
   // want() = "tokens for this language are ready NOW"; the first call for a
   // language outside the core asks the catalogue and returns false — the load
   // then fires da-hl-ready and this file is repainted by the anchors path.
-  if (!hlAllowed(entry) || !api?.want?.(lang)) return;
+  if (!api?.want?.(lang)) return;
+  const f = entry.fileData;
   const themeName = HL_THEME();
   const content = shadowHostOf(entry)?.shadowRoot?.querySelector("[data-content]");
   if (!content) return;
@@ -780,7 +843,6 @@ function hlColorize(entry, lang) {
   if (!pending.length) return;
   // Tokenize ONCE per content+theme (memo on the entry): a later pass only
   // paints the NEW rows from the memo — no second tokenization of the file.
-  const f = entry.fileData;
   const key = `${themeName}|${f.after?.length ?? -1}|${f.before?.length ?? -1}`;
   if (entry._hlCache?.key !== key) {
     const _t0 = performance.now();
@@ -789,7 +851,7 @@ function hlColorize(entry, lang) {
     // No theme registered yet (the lib sets it on its first tokenization):
     // do NOT cache the failure — a later pass retries once the theme lands.
     if (!afterTok && !beforeTok) return;
-    entry._hlCache = { key, afterTok, beforeTok, ms: Math.round(performance.now() - _t0) };
+    entry._hlCache = { mode: "file", key, afterTok, beforeTok, ms: Math.round(performance.now() - _t0) };
     window.__DA_LAST_HL = { path: entry.path, ms: entry._hlCache.ms, lines: afterTok?.length ?? 0, at: Date.now() };
   }
   const { afterTok, beforeTok } = entry._hlCache;
@@ -797,19 +859,22 @@ function hlColorize(entry, lang) {
   entry._hlRuns = (entry._hlRuns ?? 0) + 1; // e2e rig telemetry (section O)
   for (const r of pending) {
     const isDel = r.dataset.lineType === "change-deletion";
-    const toks = (isDel ? beforeTok : afterTok)?.[parseInt(r.dataset.line, 10) - 1];
-    if (!toks) continue;
-    if (!r.querySelector("span")) continue;
-    // Replace the content of the WHOLE ROW, not of the first span: pierre's
-    // tokens live in SEVERAL sibling spans and writing the whole line
-    // into the first left the remaining originals = DUPLICATED
-    // text ("kind: note: note", Damian's report in the app; the rig
-    // did not see it because the assertions were substring-based).
-    r.innerHTML = toks
-      .map((tk) => (tk.color ? `<span style="color:${tk.color}">${esc(tk.content)}</span>` : esc(tk.content)))
-      .join("");
-    r.dataset.hl = themeName;
+    paintHlRow(r, (isDel ? beforeTok : afterTok)?.[parseInt(r.dataset.line, 10) - 1], themeName);
   }
+}
+
+function hlColorize(entry, lang) {
+  // IN EDIT MODE pierre's editor rules ALONE: its rows live re-rendering
+  // on every keystroke (with SPAN mirrors hanging off the host) and fileData.after goes STALE
+  // while editing — rewriting their innerHTML with tokens from the previous
+  // content corrupted the render (what you typed showed black/overwritten, report
+  // Damian 28/10). It was also the root of the old "duplicate edit".
+  if (entry.edit) return;
+  const f = entry.fileData;
+  if (!f) return;
+  // Exact whole-file colors need both sides inside the budget; past it (or
+  // with no source at all: the server's caps) the ROWS are the source.
+  return hlAllowed(entry) ? hlColorizeFull(entry, lang) : hlColorizeRows(entry, lang);
 }
 
 // First paint of the colors is DEFERRED (idle): the diff must be on screen
@@ -3927,6 +3992,9 @@ function hydrateFileDiff(entry) {
   fd.render({ fileContainer: container, fileDiff: meta });
   fd.setThemeType(theme);
   attachStructureObserver(entry);
+  // Patch-only entries paint from their rows (0.23.0): same deferred pass as
+  // the full-content branch above.
+  if (hlLang) scheduleHighlight(entry, hlLang);
 }
 
 // Collapse DESTROYS the FileDiff: memory stays bounded by the expanded set
@@ -4857,6 +4925,13 @@ async function backToWorking() {
 let pendingRefresh = false;
 let refreshInFlight = null;
 let refreshGen = 0;
+// A trigger that landed while a same-target read was in flight. The read
+// started BEFORE it (the fork parks a one-shot focus and notifies; our own
+// write notifies too), so its payload may predate the change: ONE trailing
+// read after it owns the burst — never a second competing read, whose stale
+// result would drop a consumed one-shot.
+let refreshQueued = false;
+let refreshQueuedExplicit = false;
 // Stable signature of the payload behind the current DOM: volatile timestamps
 // stripped (generatedAt changes on EVERY server read; a live turn's
 // stoppedAt is "now"). Two reads of unchanged data compare equal → refresh
@@ -5011,9 +5086,16 @@ async function refresh(explicit = false) {
   }
   // Coalesce: two near-simultaneous triggers (our own write + an agent
   // change) share ONE read/render. Actions that depend on fresh state
-  // (revert) await this promise.
+  // (revert) await this promise. A coalesced trigger still QUEUES one
+  // trailing read: the in-flight one may have started before it (a focus
+  // parked after the read's request left would otherwise resolve only on a
+  // read that never comes).
   const target = refreshTarget();
-  if (refreshInFlight && refreshInFlight.target === target) return refreshInFlight;
+  if (refreshInFlight && refreshInFlight.target === target) {
+    refreshQueued = true;
+    refreshQueuedExplicit = refreshQueuedExplicit || explicit;
+    return refreshInFlight;
+  }
   const gen = ++refreshGen; // supersedes any in-flight run aimed elsewhere
   const run = (async () => {
   const root = document.getElementById("root");
@@ -5099,7 +5181,16 @@ async function refresh(explicit = false) {
     root.classList.remove("loading");
   }
   })();
-  const wrapped = run.finally(() => { if (refreshInFlight === wrapped) refreshInFlight = null; });
+  const wrapped = run.finally(() => {
+    const mine = refreshInFlight === wrapped;
+    if (mine) refreshInFlight = null;
+    if (refreshQueued) {
+      const againExplicit = refreshQueuedExplicit;
+      refreshQueued = false;
+      refreshQueuedExplicit = false;
+      if (mine) refresh(againExplicit); // the trailing read of the burst
+    }
+  });
   wrapped.target = target;
   wrapped.gen = gen;
   refreshInFlight = wrapped;

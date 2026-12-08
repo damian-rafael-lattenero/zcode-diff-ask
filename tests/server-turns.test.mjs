@@ -643,24 +643,62 @@ test("0.10.8 regression (restart race): the stop that lands in the NEXT server l
     stdio: ["pipe", "pipe", "pipe"],
   });
   child.stderr.on("data", () => {}); // keep the pipe drained
-  const reply = new Promise((resolve) => {
-    let buf = "";
-    child.stdout.on("data", (d) => {
-      buf += d;
-      for (const line of buf.split("\n")) {
-        if (!line.trim()) continue;
-        try {
-          const msg = JSON.parse(line);
-          if (msg.id === 7) resolve(msg.result?.structuredContent ?? null);
-        } catch { /* partial line */ }
-      }
-    });
+  // RPC by id over the child's stdio. Every wait below is a CONDITION with a
+  // deadline, never a guessed boot/drain duration: under the suite's load the
+  // old fixed 300/250 ms let the stop land before the window healed (the
+  // restart test failed exactly there, while passing alone).
+  let rid = 100;
+  let obuf = "";
+  const waiting = new Map();
+  child.stdout.on("data", (d) => {
+    obuf += d;
+    let nl;
+    while ((nl = obuf.indexOf("\n")) !== -1) {
+      const line = obuf.slice(0, nl).trim();
+      obuf = obuf.slice(nl + 1);
+      if (!line) continue;
+      try {
+        const msg = JSON.parse(line);
+        const settle = waiting.get(msg.id);
+        if (settle) { waiting.delete(msg.id); settle(msg.result?.structuredContent ?? null); }
+      } catch { /* partial line */ }
+    }
   });
-  await new Promise((r) => setTimeout(r, 300)); // let it boot + heal
+  const call = (name) => new Promise((resolve) => {
+    const id = ++rid;
+    const timer = setTimeout(() => { waiting.delete(id); resolve(null); }, 3000);
+    waiting.set(id, (v) => { clearTimeout(timer); resolve(v); });
+    try {
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: {} } })}\n`);
+    } catch {
+      clearTimeout(timer);
+      waiting.delete(id);
+      resolve(null);
+    }
+  });
+  const until = async (fn, ms = 10000) => {
+    const deadline = Date.now() + ms;
+    const attempt = async () => {
+      const v = await fn();
+      if (v || Date.now() > deadline) return v ?? null;
+      return new Promise((r) => setTimeout(r, 50)).then(attempt);
+    };
+    return attempt();
+  };
+  // Boot heal is an EVENT: the first tap_state answers once the child is up
+  // and has reopened the window from the log.
+  const healed = await until(async () => {
+    const st = await call("tap_state");
+    return (st?.openTurns ?? 0) >= 1 ? st : null;
+  });
+  assert.ok(healed, "life 2 reopened the open window from the log (boot heal)");
   fs.appendFileSync(RINBOX, `${JSON.stringify({ type: "stop", sid: "sR", cwd: A, reply: "cerrado tras el restart", at: new Date(T0 + 8_000).toISOString() })}\n`);
-  await new Promise((r) => setTimeout(r, 250)); // the stop travels (watcher/drain)
-  child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "list_turns", arguments: {} } })}\n`);
-  const list2 = await reply;
+  // The stop closes the window: list_turns is the completion event, bounded.
+  const list2 = await until(async () => {
+    const r = await call("list_turns");
+    const t = r?.turns?.find((x) => x.prompt === "turn crosses the restart");
+    return t && !t.isLive ? r : null;
+  });
   child.kill();
   assert.ok(list2, "life 2 answered");
   const done = list2.turns.find((t) => t.prompt === "turn crosses the restart");
