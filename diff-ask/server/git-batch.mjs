@@ -63,6 +63,20 @@ class BatchProc {
     }
   }
 
+  // Fail every queued read NOW. Replies already sitting in the OS buffer are
+  // delivered after the kill was issued, so without this the reads could
+  // settle with content the caller asked to abandon — and the test could not
+  // tell a failed read from one that won the race (measured on the Linux
+  // runner, 08/12: the reply beat the signal).
+  failAll() {
+    this.dead = true;
+    if (this.stall) {
+      clearTimeout(this.stall);
+      this.stall = null;
+    }
+    for (const resolve of this.queue.splice(0)) resolve(null);
+  }
+
   #armStall() {
     if (this.stall) clearTimeout(this.stall);
     if (this.queue.length === 0) return;
@@ -156,8 +170,13 @@ export function catBatchShow(ref, p, cwd) {
   return obtain(cwd).request(`${ref}:${p}`);
 }
 
-// Test + shutdown hook: kill every live process and clear the registry.
+// Test + shutdown hook: fail every pending read, kill every live process and
+// clear the registry — a read in flight when the caller closes the batch ends
+// as null, never as content that raced the signal.
 export function closeAllGitBatch() {
-  for (const proc of procs.values()) proc.kill();
+  for (const proc of procs.values()) {
+    proc.failAll();
+    proc.kill();
+  }
   procs.clear();
 }
