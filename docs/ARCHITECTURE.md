@@ -77,7 +77,9 @@ power is `git` + `fs.watch`.
   accumulates the touched paths and at Stop the server groups by repo: the
   commits made IN the window + the files dirty at the end + the files touched
   outside any repo. One JSON per turn in `turns2/`, global across sessions;
-  `latest` diffs the open turn against the LIVE tree.
+  `latest` diffs the open turn against the LIVE tree. A mid-turn STEER does
+  not open a new ZCode turn (and fires no hook), but the app's message store
+  cuts the window per user input — see "A steer is a turn (0.23.2)" below.
   **Recording is a pure per-session fold (0.10.8, `turn-fold.mjs`)**: the
   inbox is an append-only log and the open state is its fold into ONE lane
   per sid — the reader's identity (the sticky request-context sid in the
@@ -114,6 +116,26 @@ power is `git` + `fs.watch`.
   even when two sessions touch one path. Spawned outside the window → not the
   turn's; a resumed child keeps its original spawn time (the unit is the
   agent the turn spawned).
+  **A steer is a turn (0.23.2).** ZCode keeps the SAME turn running when the
+  user steers mid-answer — soft ("⏳ Soft steer") or hard ("⚡ Cut and
+  continue") — and no prompt hook fires, so the prompt→stop window alone
+  lumped the steer's work into the opening prompt's turn. The app's store
+  names every real user message that entered the turn (`anchor.turnId`, its
+  `time_created` = the instant it was persisted into the history — the drain
+  for a guide — and the assistant answer under that message id), so
+  `appTurnRecords` cuts each turnId group at those boundaries through the
+  PURE `turn-split.mjs` (laws S1–S6: partition, order, opener owns its turn,
+  the boundary belongs to the new segment, totality, idempotence) and lists
+  one record per user message; a steer that wrote nothing is still a turn.
+  The server merge trims the tap's record at the turn's first steer — its
+  reply becomes the answer BEFORE the steer (the Stop hook's reply is the
+  whole turn's final one) and its stop is exact, no late-flush band — and
+  lets the later segments stand alone. `turn://list`'s live row and
+  `diff://turn/latest` re-open at the latest steer (prompt, window and
+  files), while the pre-steer work stays its own saved segment. A debounced
+  watcher on the app's database compares each open turn's real-user input
+  signal and repaints only when the user actually spoke (the store also
+  changes on every streamed token, so raw writes never notify).
   Known gap: the app's panel also hides generated-UI source files
   (`::visualize` references parsed from the reply) — not ported here.
 - `log://commits`, `diff://commit/<hash>` — commit browser (pages of 10 +

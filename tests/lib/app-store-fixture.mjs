@@ -97,11 +97,54 @@ export function createAppStore(dir) {
       );
     },
     // A user prompt exactly as the app stores it: the message row + its text
-    // part. Returns the message id checkpoints point at.
-    prompt(sid, atMs, text) {
+    // part, carrying the turnId its checkpoints share (0.23.2). Returns the
+    // message id checkpoints point at.
+    prompt(sid, atMs, text, { turnId = null, delivery = "startNow" } = {}) {
       const id = `msg_${randomUUID()}`;
+      const data = {
+        role: "user",
+        agent: "zcode-agent",
+        semantics: { origin: "real_user", kind: "user_prompt" },
+        ...(turnId
+          ? {
+              anchor: { turnId, origin: "realUser" },
+              metadata: { inputIntent: { admittedDelivery: delivery, admissionSeq: 1 } },
+            }
+          : {}),
+      };
       db.prepare("insert into message (id, session_id, time_created, time_updated, data, sequence) values (?, ?, ?, ?, ?, ?)").run(
-        id, sid, atMs, atMs, JSON.stringify({ role: "user", agent: "zcode-agent" }), 1,
+        id, sid, atMs, atMs, JSON.stringify(data), 1,
+      );
+      db.prepare("insert into part (id, message_id, session_id, time_created, data, sequence) values (?, ?, ?, ?, ?, ?)").run(
+        `part_${randomUUID()}`, id, sid, atMs, JSON.stringify({ type: "text", text }), 1,
+      );
+      return id;
+    },
+    // A mid-turn STEER exactly as the app stores it: a real user message on the
+    // SAME turnId as the prompt that opened the turn, delivered into the
+    // running history. The soft steer ("⏳ Soft steer") requests "guide"; the
+    // hard one ("⚡ Cut and continue") requests "interrupt" and is still
+    // admitted as a guide — both are the same row shape, which is why the panel
+    // reads the boundary from the message, not from the delivery label.
+    steer(sid, atMs, text, { turnId, requested = "guide", admissionSeq = 2 } = {}) {
+      const id = `msg_${randomUUID()}`;
+      const data = {
+        role: "user",
+        agent: "zcode-agent",
+        semantics: { origin: "real_user", kind: "user_prompt" },
+        anchor: { turnId, origin: "realUser" },
+        metadata: {
+          turnSteerDelivery: "guide",
+          inputPresentation: "user_steer",
+          inputIntent: {
+            requestedDelivery: requested,
+            admittedDelivery: "guide",
+            admissionSeq,
+          },
+        },
+      };
+      db.prepare("insert into message (id, session_id, time_created, time_updated, data, sequence) values (?, ?, ?, ?, ?, ?)").run(
+        id, sid, atMs, atMs, JSON.stringify(data), admissionSeq,
       );
       db.prepare("insert into part (id, message_id, session_id, time_created, data, sequence) values (?, ?, ?, ?, ?, ?)").run(
         `part_${randomUUID()}`, id, sid, atMs, JSON.stringify({ type: "text", text }), 1,
@@ -120,12 +163,13 @@ export function createAppStore(dir) {
       return id;
     },
     // One app turn window (turn_usage) with its session title — the exact
-    // columns the turns tool reads.
-    turn(sid, fromMs, toMs, { status = "completed", title = null } = {}) {
+    // columns the turns tool reads. `turnId` links the window to the app's
+    // records (a steered turn is reported as its segments).
+    turn(sid, fromMs, toMs, { status = "completed", title = null, turnId = null } = {}) {
       db.prepare("update session set title = ? where id = ?").run(title, sid);
       db.prepare(
-        "insert into turn_usage (session_id, status, started_at, completed_at, duration_ms) values (?, ?, ?, ?, ?)",
-      ).run(sid, status, fromMs, toMs, toMs - fromMs);
+        "insert into turn_usage (session_id, turn_id, status, started_at, completed_at, duration_ms) values (?, ?, ?, ?, ?, ?)",
+      ).run(sid, turnId, status, fromMs, toMs, toMs - fromMs);
     },
     // One workspace checkpoint exactly as the app persists it: a
     // tool-result artifact plus its session_entry row. `messageId` is the

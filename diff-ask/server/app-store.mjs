@@ -24,6 +24,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { aggregateTurnFiles, parseCheckpointArtifact, parseCheckpointEvent } from "./turn-files.mjs";
+import { splitTurnAtInputs } from "./turn-split.mjs";
 
 const CHECKPOINT_TYPE = "runtime/workspace_checkpoint";
 const MEMO_MAX = 64; // turns whose artifacts stay parsed
@@ -182,9 +183,15 @@ export async function appTurnFiles({ sid, fromMs, toMs }) {
 // turns were invisible (report 04/12: qwen_index's last turn missing). The app
 // records EVERY turn in its own store; this reads it.
 //
-// Per turn: the prompt is the text of the user message the checkpoint points
-// at (payload.messageId → message → part), the reply is the last assistant
-// text under that same parent. Windows come from the checkpoints themselves.
+// A ZCode turn keeps running through a mid-turn steer, so its checkpoint group
+// is finer than what the user said: 0.23.2 cuts it at every real user message
+// that entered the history (turn-split.mjs), and each cut becomes its own
+// record — a steer that wrote nothing is still a turn.
+//
+// Per record: the prompt is the text of the boundary's user message, the reply
+// is the last assistant text under that same parent. Windows come from the
+// checkpoints themselves, exact at both ends (a later segment starts at the
+// boundary, so the +2 s late-flush guard would leak its writes backwards).
 
 /** `in (?, …)` chunks: SQLite caps the bound parameters per statement. */
 const CHUNK = 300;
@@ -251,16 +258,76 @@ function repliesOfMessages(db, sid, userMessageIds) {
 
 const turnListCache = new Map(); // sid → { key, records }
 
+// ---- real user inputs: the turn's boundaries (0.23.2) --------------------
+//
+// A turn is named by the turnId its checkpoints share; every REAL user
+// message carrying that turnId is one speech act inside it: the first opens
+// the turn, each later one — a ⏳ soft steer, a ⚡ cut-and-continue hard steer,
+// a plan-approval follow-up — opens a new one. The message's time_created is
+// when the app persisted it INTO the turn's history (for a guide that is the
+// drain, not the admission), which is the honest split instant: work already
+// in flight stays with the step that was running.
+//
+// Queued inputs (admittedDelivery "queue") are NOT boundaries: a queued
+// message runs as its own turn after this one stops. Older stores carry no
+// `semantics`: the app's synthetic markers then decide (a reminder is
+// synthetic or model-only; a typed prompt is neither).
+
+function isRealUserInput(row) {
+  if (row.admitted === "queue") return false;
+  const origin = String(row.origin ?? "");
+  if (origin === "real_user") return true;
+  if (origin) return false; // agent_runtime, system, …
+  return (
+    Number(row.synthetic) !== 1 &&
+    row.visibility !== "model-only" &&
+    row.meta_visibility !== "model-only"
+  );
+}
+
+/** @returns {{messageId:string, turnId:string, atMs:number}[]} */
+function userInputsOf(db, sid) {
+  let rows;
+  try {
+    rows = db
+      .prepare(
+        `select id,
+                time_created,
+                json_extract(data, '$.anchor.turnId') as turn_id,
+                coalesce(json_extract(data, '$.semantics.origin'), '') as origin,
+                coalesce(json_extract(data, '$.metadata.inputIntent.admittedDelivery'), '') as admitted,
+                coalesce(json_extract(data, '$.synthetic'), 0) as synthetic,
+                coalesce(json_extract(data, '$.visibility'), '') as visibility,
+                coalesce(json_extract(data, '$.metadata.visibility'), '') as meta_visibility
+         from message
+         where session_id = ? and json_extract(data, '$.role') = 'user'
+         order by time_created`,
+      )
+      .all(sid);
+  } catch {
+    return []; // a store without the message table: no boundaries to read
+  }
+  return rows
+    .filter(isRealUserInput)
+    .map((row) => ({
+      messageId: row.id,
+      turnId: String(row.turn_id ?? ""),
+      atMs: row.time_created,
+    }))
+    .filter((input) => input.turnId);
+}
+
 /**
  * The app's turn records for one session, or null when the app does not know
  * it (no session row, no checkpoints, no sqlite). Each record matches the
- * tap's shape: id (the app's turnId), sid, workspace, prompt, reply,
- * startedAt, stoppedAt, source:"app". A turn still RUNNING has stoppedAt = its
- * latest checkpoint so far — the panel's next refresh sees it grow.
+ * tap's shape: id (the app's turnId — a steered turn appends `~<messageId>`
+ * per segment), sid, workspace, prompt, reply, startedAt, stoppedAt,
+ * source:"app". A turn still RUNNING has stoppedAt = its latest checkpoint so
+ * far — the panel's next refresh sees it grow.
  *
  * Cost: a handful of queries for the WHOLE list (the per-turn lookups are
  * batched — 89 turns cost ~1 s when each was its own query), then cached by
- * the checkpoint set.
+ * the checkpoint set and the user inputs.
  */
 export async function appTurnRecords({ sid }) {
   if (!sid) return null;
@@ -288,46 +355,161 @@ export async function appTurnRecords({ sid }) {
       )
       .all(sid, CHECKPOINT_TYPE);
     if (!rows.length) return null;
-    // The cache key is the checkpoint set itself: count + last stamp.
-    const key = `${rows.length}:${rows.at(-1)?.time_created ?? 0}`;
+    // The cache key is every INPUT of the answer: the checkpoint set AND the
+    // user inputs (a steer arrives with no new checkpoint; the list must still
+    // see the boundary).
+    const inputs = userInputsOf(db, sid);
+    const lastInput = inputs.at(-1);
+    const key = `${rows.length}:${rows.at(-1)?.time_created ?? 0}:${inputs.length}:${lastInput?.atMs ?? 0}:${lastInput?.messageId ?? ""}`;
     if (turnListCache.get(sid)?.key === key) return turnListCache.get(sid).records;
 
-    const byTurn = new Map(); // turnId → { turnId, messageId, first, last }
+    const byTurn = new Map(); // turnId → { turnId, messageId, marks }
     for (const row of rows) {
       const turnId = row.turn_id;
       if (!turnId) continue;
-      const cur = byTurn.get(turnId) ?? {
-        turnId,
-        messageId: row.message_id ?? null,
-        first: row.time_created,
-        last: row.time_created,
-      };
-      cur.last = row.time_created;
+      const cur = byTurn.get(turnId) ?? { turnId, messageId: null, marks: [] };
+      cur.marks.push({ ms: row.time_created });
       if (!cur.messageId && row.message_id) cur.messageId = row.message_id;
       byTurn.set(turnId, cur);
     }
     if (!byTurn.size) return null;
-    const turns = [...byTurn.values()];
-    const promptIds = [...new Set(turns.map((t) => t.messageId).filter(Boolean))];
+    const inputsByTurn = new Map();
+    for (const input of inputs) {
+      if (!byTurn.has(input.turnId)) continue;
+      const list = inputsByTurn.get(input.turnId) ?? [];
+      list.push(input);
+      inputsByTurn.set(input.turnId, list);
+    }
+    // One record per segment. A steered turn yields its opener plus one record
+    // per steer; a steer is a turn because the user spoke, so it is listed even
+    // when it wrote nothing. The opener keeps the old rule: with no checkpoints
+    // of its own it is the tap's (or the live row's) story.
+    const segments = [];
+    for (const turn of byTurn.values()) {
+      for (const seg of splitTurnAtInputs(turn.marks, inputsByTurn.get(turn.turnId) ?? [])) {
+        if (seg.index === 0 && seg.count === 0) continue;
+        segments.push({ turn, seg });
+      }
+    }
+    if (!segments.length) return null;
+    const promptIds = [
+      ...new Set(
+        segments.map(({ turn, seg }) => seg.input?.messageId ?? turn.messageId).filter(Boolean),
+      ),
+    ];
     const prompts = textsOfMessages(db, promptIds);
     const replies = repliesOfMessages(db, sid, promptIds);
     const workspace = session.directory ?? "";
-    const records = turns.map((t) => ({
-      id: t.turnId,
-      sid,
-      workspace,
-      prompt: (prompts.get(t.messageId) ?? "").trim(),
-      reply: (replies.get(t.messageId) ?? "").trim(),
-      startedAt: new Date(t.first).toISOString(),
-      stoppedAt: new Date(t.last).toISOString(),
-      source: "app",
-      repos: [],
-      outside: [],
-    }));
+    const records = segments.map(({ turn, seg }) => {
+      const messageId = seg.input?.messageId ?? turn.messageId;
+      return {
+        // Segment 0 keeps the turn's own id (stable for the whole turn); a
+        // steer appends its message id — "~" is opaque and URL-safe.
+        id: seg.index === 0 ? turn.turnId : `${turn.turnId}~${seg.input.messageId}`,
+        sid,
+        workspace,
+        prompt: (prompts.get(messageId) ?? "").trim(),
+        reply: (replies.get(messageId) ?? "").trim(),
+        startedAt: new Date(seg.fromMs).toISOString(),
+        stoppedAt: new Date(seg.toMs).toISOString(),
+        source: "app",
+        repos: [],
+        outside: [],
+        // Split identity for the server's merge (0.23.2): a tap record of the
+        // same turn is trimmed at its first steer's `boundaryAt`, and an app
+        // segment's stop is exact (no late-flush guard).
+        parentTurnId: turn.turnId,
+        segIndex: seg.index,
+        boundaryAt: seg.input ? new Date(seg.input.atMs).toISOString() : null,
+        exactStop: true,
+      };
+    });
     records.sort((a, b) => Date.parse(b.stoppedAt) - Date.parse(a.stoppedAt));
     turnListCache.set(sid, { key, records });
     if (turnListCache.size > MEMO_MAX) turnListCache.delete(turnListCache.keys().next().value);
     return records;
+  } catch {
+    return null;
+  } finally {
+    try {
+      db.close();
+    } catch {
+      /* already closed */
+    }
+  }
+}
+
+/**
+ * The real-user input signal of one session since `fromMs`: a compact string
+ * that moves exactly when the user speaks (count + latest message id). The
+ * server's database watcher compares it to repaint a LIVE turn when a steer
+ * lands — the store also changes on every streamed token, so the notification
+ * must not fire on raw writes. null = the store could not be read.
+ * @param {{sid:string, fromMs:number}} window
+ * @returns {Promise<string|null>}
+ */
+export async function appInputSignal({ sid, fromMs }) {
+  if (!sid) return null;
+  const DatabaseSync = await loadSqlite();
+  if (!DatabaseSync) return null;
+  let db;
+  try {
+    db = new DatabaseSync(dbPath(), { readOnly: true });
+  } catch {
+    return null;
+  }
+  try {
+    const rows = db
+      .prepare(
+        `select id,
+                time_created,
+                json_extract(data, '$.anchor.turnId') as turn_id,
+                coalesce(json_extract(data, '$.semantics.origin'), '') as origin,
+                coalesce(json_extract(data, '$.metadata.inputIntent.admittedDelivery'), '') as admitted,
+                coalesce(json_extract(data, '$.synthetic'), 0) as synthetic,
+                coalesce(json_extract(data, '$.visibility'), '') as visibility,
+                coalesce(json_extract(data, '$.metadata.visibility'), '') as meta_visibility
+         from message
+         where session_id = ? and time_created >= ? and json_extract(data, '$.role') = 'user'
+         order by time_created`,
+      )
+      .all(sid, fromMs);
+    const inputs = rows.filter((row) => isRealUserInput(row) && row.turn_id);
+    return `${inputs.length}:${inputs.at(-1)?.id ?? ""}`;
+  } catch {
+    return null;
+  } finally {
+    try {
+      db.close();
+    } catch {
+      /* already closed */
+    }
+  }
+}
+/**
+ * The REAL user inputs of one session inside [fromMs, toMs], with their text:
+ * the boundaries a steered turn is cut at. Exposed for tools/turns.mjs so the
+ * CLI and the panel tell the same story — null means the store could not be
+ * read (the caller keeps its whole-window row).
+ * @param {{sid:string, fromMs:number, toMs:number}} window
+ * @returns {Promise<{messageId:string, turnId:string, atMs:number, prompt:string}[] | null>}
+ */
+export async function appUserInputs({ sid, fromMs, toMs }) {
+  if (!sid) return null;
+  const DatabaseSync = await loadSqlite();
+  if (!DatabaseSync) return null;
+  let db;
+  try {
+    db = new DatabaseSync(dbPath(), { readOnly: true });
+  } catch {
+    return null;
+  }
+  try {
+    if (!db.prepare("select 1 from session where id = ?").get(sid)) return null;
+    const inputs = userInputsOf(db, sid).filter((i) => i.atMs >= fromMs && i.atMs <= toMs);
+    if (!inputs.length) return [];
+    const prompts = textsOfMessages(db, inputs.map((i) => i.messageId));
+    return inputs.map((i) => ({ ...i, prompt: (prompts.get(i.messageId) ?? "").trim() }));
   } catch {
     return null;
   } finally {

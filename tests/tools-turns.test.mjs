@@ -83,6 +83,25 @@ test("a window with no checkpoints reports zero files honestly — nothing is in
   assert.deepEqual(t.files, []);
 });
 
+test("a steered turn is reported as its segments, never one lumped row (0.23.2)", async () => {
+  const store = mkScene();
+  const sid = "sess_tt_steer";
+  store.know(sid);
+  const T = Date.now() - 300_000;
+  const p = store.prompt(sid, T, "first prompt", { turnId: "turn_tt" });
+  store.answer(sid, T + 500, p, "first answer");
+  store.checkpoint(sid, T + 1_000, "Write", [written("/repo/a.ts", "a\n")], { messageId: p, turnId: "turn_tt" });
+  const s = store.steer(sid, T + 30_000, "steer please", { turnId: "turn_tt" });
+  store.answer(sid, T + 31_000, s, "second answer");
+  store.checkpoint(sid, T + 31_500, "Write", [written("/repo/b.ts", "b\n")], { messageId: p, turnId: "turn_tt" });
+  store.turn(sid, T, T + 60_000, { title: "steered", turnId: "turn_tt" });
+
+  const turns = (await turnsSince({ sinceMs: T - 1_000, untilMs: T + 120_000 })).filter((t) => t.sid === sid);
+  assert.equal(turns.length, 2, "one turn_usage row, two user messages, two rows");
+  assert.deepEqual(turns.map((t) => t.prompt), ["first prompt", "steer please"]);
+  assert.deepEqual(turns.map((t) => t.files.map((f) => f.path)), [["/repo/a.ts"], ["/repo/b.ts"]]);
+});
+
 test("a session the app does not know contributes no window (turn_usage is the only source)", async () => {
   const store = mkScene();
   const T = Date.now();

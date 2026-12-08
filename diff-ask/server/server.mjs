@@ -28,7 +28,7 @@ import readline from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import zlib from "node:zlib";
 import { foldTurnEvent, reopenWindows, sliceByWindow, TURN_OPEN_MAX_MS, PROMPT_MAX, REPLY_MAX, TURN_LANES_CAP } from "./turn-fold.mjs";
-import { appTurnFiles, appTurnRecords, artifactsRoot } from "./app-store.mjs";
+import { appInputSignal, appTurnFiles, appTurnRecords, artifactsRoot, dbPath } from "./app-store.mjs";
 import { catBatchShow } from "./git-batch.mjs";
 import { createReviewStore, reviewSigOf, statSig } from "./review-store.mjs";
 
@@ -871,6 +871,25 @@ function liveLane(sid) {
   return best;
 }
 
+// The live turn AS THE USER LAST SPOKE (0.23.2): the hook lane says when the
+// turn opened, but a mid-turn steer re-opens it — the row's prompt and window
+// become the steer's, and the pre-steer work stands as a saved segment. Only
+// the task's own session can be asked; global mode has no app session.
+async function liveTurn(sid) {
+  const lane = liveLane(sid);
+  if (!lane || !sid) return lane;
+  const app = (await appTurnRecords({ sid })) ?? [];
+  let latest = null;
+  for (const r of app) {
+    if (Number(r.segIndex) <= 0 || !r.boundaryAt) continue;
+    const at = Date.parse(r.boundaryAt);
+    if (!Number.isFinite(at) || at < lane.startMs) continue;
+    if (!latest || at > latest.at) latest = { at, r };
+  }
+  if (!latest) return lane;
+  return { ...lane, startMs: latest.at, prompt: latest.r.prompt || lane.prompt };
+}
+
 // The union TERRITORY of every open lane (0.10.6: "only the
 // session/task" [translated]): each lane's workspace tree, the agent-worktree
 // containers, and ~/.zcode (session state — plans, memories). Writes
@@ -1231,11 +1250,15 @@ export function outsideEntry(raw, home = os.homedir()) {
 // checkpoint lands ≥17 s after it, and a band there would let a turn claim
 // the previous turn's last writes), closed 2 s past the stop (a row the app
 // flushes late still belongs to the turn; the next one writes ≥17 s later).
-async function turnItems({ sid, startedAt, stoppedAt }) {
+async function turnItems({ sid, startedAt, stoppedAt, exactStop = false }) {
   const fromMs = Date.parse(startedAt ?? "");
   const toMs = Date.parse(stoppedAt ?? "");
   if (!sid || !Number.isFinite(fromMs) || !Number.isFinite(toMs)) return null;
-  return appTurnFiles({ sid, fromMs, toMs: toMs + TURN_GUARD_MS });
+  // A Stop hook fires before the app flushes its last checkpoint, so tap
+  // windows carry a 2 s band past the stop. A window that ends at a steer
+  // boundary (or at a checkpoint) must be EXACT: the next segment starts
+  // there, and the band would pull its first writes backwards.
+  return appTurnFiles({ sid, fromMs, toMs: toMs + (exactStop ? 0 : TURN_GUARD_MS) });
 }
 
 async function finalizeWindow(t, { interrupted }) {
@@ -1341,9 +1364,54 @@ function ensureAppWatcher() {
   }
 }
 
+// A steer writes a MESSAGE row, not a checkpoint, so the artifacts watcher
+// never sees it. The app's database does change — on every streamed token too
+// — so this watcher does not notify on writes: it compares each OPEN turn's
+// real-user input signal and repaints only when the user actually spoke
+// (0.23.2). One small indexed query per open lane per burst.
+let dbWatcher = null;
+let dbNotifyTimer = null;
+const lastInputSignal = new Map(); // sid -> signal string
+
+async function refreshLiveInputs() {
+  let changed = false;
+  for (const lane of openTurns.values()) {
+    const sig = await appInputSignal({ sid: lane.sid, fromMs: lane.startMs });
+    if (sig === null) continue; // store unreadable: make no claim
+    if (lastInputSignal.get(lane.sid) === sig) continue;
+    lastInputSignal.set(lane.sid, sig);
+    changed = true;
+  }
+  for (const sid of lastInputSignal.keys()) if (!openTurns.has(sid)) lastInputSignal.delete(sid);
+  if (changed) for (const uri of subs) sendNotification("notifications/resources/updated", { uri });
+}
+
+function ensureDbWatcher() {
+  if (dbWatcher) return;
+  const db = dbPath();
+  const dir = path.dirname(db);
+  const base = path.basename(db);
+  try {
+    dbWatcher = fs.watch(dir, (_evt, file) => {
+      if (!String(file ?? "").startsWith(base)) return; // -wal / -shm share the prefix
+      clearTimeout(dbNotifyTimer);
+      dbNotifyTimer = setTimeout(() => {
+        dbNotifyTimer = null;
+        refreshLiveInputs().catch(() => {});
+      }, 500);
+      dbNotifyTimer.unref?.();
+    });
+    dbWatcher.on("error", () => { dbWatcher?.close(); dbWatcher = null; });
+    dbWatcher.unref?.();
+  } catch {
+    /* no db dir: the live turn still repaints on checkpoints and the stop */
+  }
+}
+
 let inboxWatcher = null;
 function ensureInboxWatcher() {
   ensureAppWatcher(); // the dir may appear after boot (first turn of a session)
+  ensureDbWatcher(); // a steer lands as a message row, not a checkpoint
   if (inboxWatcher) return;
   try {
     fs.mkdirSync(DA_STATE_DIR, { recursive: true });
@@ -1506,6 +1574,16 @@ function deletedTurnRows() {
   }
 }
 
+// Turn windows are HALF-OPEN [start, stop): a steer segment begins exactly
+// where its predecessor ended (same instant), and those are different turns.
+// A zero-width window has no span of its own — it only matches by id, or when
+// a deletion's span strictly contains its instant.
+function windowsOverlap(s, e, a, b) {
+  if (s === e) return a < s && s < b;
+  if (a === b) return s < a && a < e;
+  return s < b && a < e;
+}
+
 function isDeletedTurn(rec) {
   const s = Date.parse(rec.startedAt ?? "") || 0;
   const e = Date.parse(rec.stoppedAt ?? "") || s;
@@ -1516,7 +1594,7 @@ function isDeletedTurn(rec) {
     if (t.sid && rec.sid && t.sid !== rec.sid) return false;
     const a = Date.parse(t.startedAt ?? "") || 0;
     const b = Date.parse(t.stoppedAt ?? "") || a;
-    return s <= b && e >= a;
+    return windowsOverlap(s, e, a, b);
   });
 }
 
@@ -1530,22 +1608,55 @@ function tombstoneTurn(rec) {
   deletedCache = null;
 }
 
+// A steer does not stop the ZCode turn: the tap's prompt→stop window covers
+// the WHOLE turn, while the app's store already cuts it into segments at every
+// real user input. The merge keeps the tap record for its stable id and prompt,
+// but trims it at the turn's first steer — its files stop where the steer
+// started, and its reply becomes the last answer BEFORE the steer (the Stop
+// hook's reply is the whole turn's final one). The steer segments then stand on
+// their own.
+function trimTapAtSteers(tap, app) {
+  const steers = app.filter((r) => Number(r.segIndex) > 0 && r.boundaryAt);
+  if (!steers.length) return tap;
+  return tap.map((rec) => {
+    const start = Date.parse(rec.startedAt ?? "") || 0;
+    const stop = Date.parse(rec.stoppedAt ?? "") || start;
+    let cut = null;
+    for (const s of steers) {
+      const at = Date.parse(s.boundaryAt);
+      if (!(at > start && at <= stop)) continue;
+      if (!cut || at < cut.at) cut = { at, s };
+    }
+    if (!cut) return rec;
+    const opener = app.find(
+      (r) => r.parentTurnId === cut.s.parentTurnId && Number(r.segIndex) === 0,
+    );
+    return {
+      ...rec,
+      stoppedAt: new Date(cut.at).toISOString(),
+      exactStop: true, // the boundary is exact: the next segment starts here
+      ...(opener ? { reply: opener.reply } : {}),
+    };
+  });
+}
+
 async function sidTurnsAsync(scopeSid) {
   const sid = scopeSid || currentSid();
   const tap = sidTurns(scopeSid);
   if (!sid) return tap.filter((t) => !isDeletedTurn(t));
   const app = await appTurnRecords({ sid });
   if (!app) return tap.filter((t) => !isDeletedTurn(t));
-  const tapWindows = tap.map((t) => {
+  const trimmed = trimTapAtSteers(tap, app);
+  const tapWindows = trimmed.map((t) => {
     const s = Date.parse(t.startedAt ?? "") || 0;
     return [s, Date.parse(t.stoppedAt ?? "") || s];
   });
   const extra = app.filter((r) => {
     const s = Date.parse(r.startedAt);
     const e = Date.parse(r.stoppedAt);
-    return !tapWindows.some(([a, b]) => s <= b && e >= a);
+    return !tapWindows.some(([a, b]) => windowsOverlap(s, e, a, b));
   });
-  return [...tap, ...extra]
+  return [...trimmed, ...extra]
     .filter((t) => !isDeletedTurn(t))
     .sort((a, b) => Date.parse(b.stoppedAt) - Date.parse(a.stoppedAt));
 }
@@ -1823,7 +1934,7 @@ async function buildTurnBundle(id, { workspace = activeWorkspace, resolveFocus =
   const sid = scopeSid || currentSid();
   // The live turn only serves THIS session (0.10.1); a foreign open turn is
   // someone else's "latest" — fall through to the saved per-session list.
-  const lane = id === "latest" ? liveLane(sid) : null;
+  const lane = id === "latest" ? await liveTurn(sid) : null;
   // A turn's files (0.10.10): { source: "app", items } — the app's own
   // truth, the list its end-of-turn summary shows — or { source: "capture",
   // repos, outside } for sessions the app does not know.
@@ -2101,7 +2212,7 @@ export async function listTurns({ skip = 0, limit = TURN_PAGE, sid: scopeSid } =
   const sid = scopeSid || currentSid();
   // The live turn only belongs to this view when it is THIS session's turn
   // (global mode serves the newest open lane — the last-processed window).
-  const live = liveLane(sid);
+  const live = await liveTurn(sid);
   const recs = (await sidTurnsAsync(scopeSid)).filter((r) => {
     // The running turn is ALREADY the live row: its derived record is the one
     // that STARTS inside the live window (its first checkpoint comes after the
