@@ -1611,10 +1611,14 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
   fs.rmSync(FXT, { recursive: true, force: true }); // hermetic fixture out
   await shot("15-picker-repos.png");
 
-//   // ============ Q. the DRAFT survives the reactive refresh (0.9.20) ============
+//   // ============ Q. DRAFTS and the READER survive a live refresh (0.23.6) =====
 //   // URGENT Damian 28/10: I type in the composer, a change to the diff arrives
-//   // (reactive refresh), and the box with what I wrote is wiped. The composer has
-//   // to stay — text, listeners and focus — in the NEW section.
+//   // (reactive refresh), and the box with what I wrote is wiped. 0.23.6: while
+//   // the box holds the keyboard the reactive render STANDS DOWN (no tick, no
+//   // movement at all); once it blurs, the deferred render re-hangs the draft
+//   // under its line — the anchored one inside the file BODY, never the
+//   // section's end. And while READING, the first visible row keeps its screen
+//   // position when lines are inserted or deleted above it.
   await panelStable();
   await expandFile(PARSER_PY);
   await evalJs(`__DA.fragSel.delete(${JSON.stringify(PARSER_PY)})`);
@@ -1638,30 +1642,144 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
   await waitForExpr(`!!document.querySelector(".composer")`, 4000);
   await cdp("Input.insertText", { text: "question typed while the folder changes" });
   await waitForExpr(`document.querySelector(".composer textarea")?.value === "question typed while the folder changes"`, 3000);
-//   // a change on disk triggers the reactive refresh (fs.watch → SSE → renderAll)
-  fs.appendFileSync(path.join(REPO, "tests/diffs/notes.md"), "\n<!-- borrador: cambio reactivo -->\n");
-  await panelStable();
-  const draft = await evalJs(`(() => {
+  await waitForExpr(`document.activeElement === document.querySelector(".composer textarea")`, 3000);
+//   // Q1 — the box is FROZEN while it holds the keyboard: a live change in the
+//   // very file being asked about must not even trigger a render.
+  const qBefore = await evalJs(`(() => {
+    const card = document.querySelector(".composer");
+    const ta = card.querySelector("textarea");
+    const r = card.getBoundingClientRect();
+    window.__qCard = card;
+    return { left: r.left, top: r.top, width: r.width, sel: [ta.selectionStart, ta.selectionEnd],
+      tick: __DA.renderTick, calls: __DA.refreshCalls, scroll: document.getElementById("root").scrollTop };
+  })()`);
+  fs.appendFileSync(path.join(REPO, PARSER_PY), "\n# borrador: cambio reactivo\n");
+  check(await until(async () => (await evalJs("__DA.refreshCalls")) > qBefore.calls, 8000),
+    "Q1: the live change reaches the panel");
+  const qStill = await evalJs(`(() => {
     const card = document.querySelector(".composer");
     const ta = card?.querySelector("textarea");
-    return {
-      alive: !!card,
-      text: ta?.value ?? null,
-      anchored: card?.closest("section.file")?.querySelector(".fname")?.textContent?.slice(0, 30) ?? null,
-      focused: document.activeElement === ta,
-      caretAtEnd: ta ? ta.selectionStart === ta.value.length : null,
-    };
+    const r = card?.getBoundingClientRect();
+    return { alive: !!card, same: window.__qCard === card, left: r?.left, top: r?.top, width: r?.width,
+      text: ta?.value ?? null, sel: ta ? [ta.selectionStart, ta.selectionEnd] : null,
+      tick: __DA.renderTick, focused: document.activeElement === ta,
+      scroll: document.getElementById("root").scrollTop };
   })()`);
-  check(draft.alive, "el composer SIGUE tras el refresh reactivo");
-  check(draft.text === "question typed while the folder changes", `what was WRITTEN survives (${JSON.stringify((draft.text ?? "").slice(0, 30))})`);
-  check((draft.anchored ?? "").includes("parser.py"), "and it lives inside the new parser.py section");
-  check(draft.focused && draft.caretAtEnd, `focus returns to the textarea with the caret at the end (focused=${draft.focused} caret=${draft.caretAtEnd})`);
+  check(qStill.alive && qStill.same, "Q1: the SAME card is still there after the live change");
+  check(qStill.text === "question typed while the folder changes", `Q1: what was WRITTEN survives (${JSON.stringify((qStill.text ?? "").slice(0, 30))})`);
+  check(qStill.tick === qBefore.tick, `Q1: the reactive render STOOD DOWN while typing (tick ${qBefore.tick} → ${qStill.tick})`);
+  check(Math.abs(qStill.left - qBefore.left) <= 1 && Math.abs(qStill.top - qBefore.top) <= 1,
+    `Q1: the box did not move a pixel (${qBefore.left.toFixed(1)},${qBefore.top.toFixed(1)} → ${qStill.left?.toFixed(1)},${qStill.top?.toFixed(1)})`);
+  check(qStill.focused && JSON.stringify(qStill.sel) === JSON.stringify(qBefore.sel),
+    `Q1: focus and caret stay put (${JSON.stringify(qStill.sel)})`);
+  check(qStill.scroll === qBefore.scroll, "Q1: the reader's scroll did not move either");
+//   // Q2 — blur applies the deferred render; the draft is re-hung in the NEW
+//   // section that replaced the one it was born in.
+  const qHome = await evalJs(`(window.__qHome = document.querySelector(".composer")?.parentElement, window.__qHome?.className ?? null)`);
+  await evalJs(`document.querySelector(".composer textarea")?.blur()`);
+  check(await until(async () => (await evalJs("__DA.renderTick")) > qStill.tick, 8000),
+    "Q2: the deferred render paints once the box blurs");
+  const qAfter = await evalJs(`(() => {
+    const card = document.querySelector(".composer");
+    const ta = card?.querySelector("textarea");
+    return { alive: !!card, same: window.__qCard === card, text: ta?.value ?? null,
+      inParser: card?.closest("section.file")?.querySelector(".fname")?.textContent?.includes("parser.py") ?? false,
+      rebuilt: card?.parentElement !== window.__qHome };
+  })()`);
+  check(qAfter.alive && qAfter.same, "Q2: the draft survives the rebuild (same node)");
+  check(qAfter.text === "question typed while the folder changes", "Q2: and its text survives the rebuild");
+  check(qAfter.inParser && qAfter.rebuilt, `Q2: it lives in the NEW parser.py section (rebuilt=${qAfter.rebuilt})`);
+  const qClose = await evalJs(`(() => { const b = document.querySelector(".composer .close"); if (!b) return null; b.click(); return true; })()`);
+  check(qClose, "Q2: the draft composer closes");
   await shot("16-borrador-sobrevive.png");
-//   // cleanup: close the composer and return the fixture to its standard state
-  const qClose = await evalJs(`(() => { const b = document.querySelector(".composer .close"); if (!b) return null; const r = b.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
-  if (qClose) await click(qClose.x, qClose.y);
+//   // Q3 — the FILE-LEVEL composer is anchored in the file BODY. A live change
+//   // while it holds the keyboard renders nothing; after blur it goes back to
+//   // the (new) body, never to the section's end (the old re-hang bug).
+  await panelStable();
+  check(await evalJs(`(() => {
+    const e = [...__DA.rendered.values()].find((x) => x.path === ${JSON.stringify(PARSER_PY)});
+    if (!e) return false;
+    e.section.classList.remove("collapsed");
+    e.section.querySelector(".file-head .fplus").click();
+    return !!document.querySelector(".composer");
+  })()`), "Q3: the file-level ＋ opens its composer");
+  await cdp("Input.insertText", { text: "file-level draft" });
+  await waitForExpr(`document.querySelector(".composer textarea")?.value === "file-level draft"`, 3000);
+  const fBefore = await evalJs(`(() => {
+    const card = document.querySelector(".composer");
+    const r = card.getBoundingClientRect();
+    window.__fCard = card;
+    window.__fBody = card.parentElement;
+    return { left: r.left, top: r.top, width: r.width, tick: __DA.renderTick, calls: __DA.refreshCalls,
+      inBody: card.parentElement.classList.contains("file-body") };
+  })()`);
+  check(fBefore.inBody, "Q3: the file composer is hung inside .file-body");
+  fs.appendFileSync(path.join(REPO, PARSER_PY), "\n# segundo borrador\n");
+  check(await until(async () => (await evalJs("__DA.refreshCalls")) > fBefore.calls, 8000),
+    "Q3: the live change reaches the panel");
+  const fStill = await evalJs(`(() => {
+    const card = document.querySelector(".composer"); const r = card?.getBoundingClientRect();
+    return { tick: __DA.renderTick, left: r?.left, top: r?.top, width: r?.width,
+      text: card?.querySelector("textarea")?.value ?? null };
+  })()`);
+  check(fStill.tick === fBefore.tick, `Q3: no render while the file composer has focus (tick ${fBefore.tick})`);
+  check(Math.abs(fStill.left - fBefore.left) <= 1 && Math.abs(fStill.top - fBefore.top) <= 1,
+    `Q3: the file box did not move (${fBefore.left.toFixed(1)},${fBefore.top.toFixed(1)} → ${fStill.left?.toFixed(1)},${fStill.top?.toFixed(1)})`);
+  await evalJs(`document.querySelector(".composer textarea")?.blur()`);
+  check(await until(async () => (await evalJs("__DA.renderTick")) > fStill.tick, 8000),
+    "Q3: the deferred render applies after blur");
+  const fAfter = await evalJs(`(() => {
+    const card = document.querySelector(".composer");
+    return { alive: !!card, same: window.__fCard === card, text: card?.querySelector("textarea")?.value ?? null,
+      inBody: card?.parentElement?.classList.contains("file-body") ?? false,
+      rebuilt: card?.parentElement !== window.__fBody, topStyle: card?.style.top };
+  })()`);
+  check(fAfter.alive && fAfter.same && fAfter.text === "file-level draft", "Q3: the file draft survives the rebuild");
+  check(fAfter.inBody && fAfter.rebuilt, `Q3: re-hung in the NEW .file-body (rebuilt=${fAfter.rebuilt})`);
+  check(fAfter.topStyle === "4px", `Q3: the file composer stays glued to the body top (${fAfter.topStyle})`);
+  await evalJs(`document.querySelector(".composer .close")?.click()`);
+//   // Q4 — READING: the row under the viewport's top edge is the anchor.
+//   // Insert a line ABOVE it; it must keep its screen position (the anchor is
+//   // its TEXT, so the shifted line number does not matter).
+  await panelStable();
+  await expandFile(PARSER_PY);
+  const readLoc = await evalJs(`__E2E.locate(${JSON.stringify(PARSER_PY)}, "def render(tokens):")`);
+  check(readLoc && readLoc.line, "Q4: I locate the row being read", readLoc?.error ?? "");
+  // Put THAT row at the very top edge of the scrollport (1px above it, so the
+  // ADJACENT previous row's bottom is outside): it becomes the reading anchor,
+  // the first row crossing #root's top.
+  const readTop = await evalJs(`(() => {
+    const e = [...__DA.rendered.values()].find((x) => x.path === ${JSON.stringify(PARSER_PY)});
+    const rows = [...e.body.querySelector("diffs-container").shadowRoot.querySelectorAll("[data-line]")]
+      .filter((r) => !r.querySelector("[data-line]"));
+    const row = rows.find((r) => r.dataset.line === ${JSON.stringify(readLoc.line)});
+    const root = document.getElementById("root");
+    root.scrollTop += row.getBoundingClientRect().top - root.getBoundingClientRect().top + 1;
+    return row.getBoundingClientRect().top;
+  })()`);
+  const readTick = await evalJs("__DA.renderTick");
+  const readScroll = await evalJs(`document.getElementById("root").scrollTop`);
+  const pySource = fs.readFileSync(path.join(REPO, PARSER_PY), "utf8");
+  fs.writeFileSync(path.join(REPO, PARSER_PY), `# inserted above the reader\n${pySource}`);
+  check(await until(async () => (await evalJs("__DA.renderTick")) > readTick, 8000),
+    "Q4: the insertion triggers a render");
+  await quiesce();
+  const readAfter = await evalJs(`__E2E.locate(${JSON.stringify(PARSER_PY)}, "def render(tokens):", undefined, true)`);
+  check(readAfter && Number(readAfter.line) > Number(readLoc.line),
+    `Q4: the inserted line really moved the row's number (${readLoc.line} → ${readAfter?.line})`);
+  check(Math.abs(readAfter.top - readTop) <= 2,
+    `Q4: the row keeps its SCREEN position (${readTop.toFixed(1)} → ${readAfter?.top?.toFixed(1)})`);
+  const readScrollAfter = await evalJs(`document.getElementById("root").scrollTop`);
+  check(readScrollAfter !== readScroll,
+    `Q4: the scroll compensated for the inserted line (scrollTop ${readScroll} → ${readScrollAfter})`);
+  const qAnchor = await evalJs("__DA.readAnchor");
+  check(qAnchor && qAnchor.text && qAnchor.kept !== null,
+    `Q4: the anchor resolved by text (kept line ${qAnchor?.kept})`);
+  await shot("16bis-lector-anclado.png");
+//   // cleanup: close any composer and return the fixture to its standard state
+  await evalJs(`document.querySelector(".composer .close")?.click()`);
   await evalJs(`__DA.fragSel.delete(${JSON.stringify(PARSER_PY)})`);
-  execFileSync("git", ["-C", REPO, "checkout", "--", "tests/diffs/notes.md"]);
+  execFileSync("git", ["-C", REPO, "checkout", "--", "tests/diffs/notes.md", PARSER_PY]);
   execFileSync("node", [path.join(HERE, "apply-fixture-mods.mjs")], { stdio: "ignore" });
   await evalJs("__DA.refresh(true)");
   await panelStable();

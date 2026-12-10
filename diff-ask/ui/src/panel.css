@@ -354,7 +354,11 @@ html[data-theme="dark"] .lang-sum .ls.has-icon.is-dark svg {
 .chip.s-D { background: var(--chip-del); }
 .chip.s-M, .chip.s-R, .chip.s-C { background: var(--chip-mod); }
 
-.file-body { padding: 6px 0; }
+/* The body is the coordinate space of every absolute child: the composer
+   hung under a line and the anchor/sel/frag/word overlay layers. Unconditional
+   (it used to be switched on by :has/has-anchors), so an anchored draft can
+   never fall back to viewport coordinates on the frame its section rebuilds. */
+.file-body { padding: 6px 0; position: relative; }
 
 .plain-note {
   padding: 10px 12px;
@@ -532,7 +536,6 @@ html[data-theme="dark"] .lang-sum .ls.has-icon.is-dark svg {
 button.danger:hover { border-color: var(--err); color: var(--err); }
 
 /* Inline anchors: the question lives collapsed over its line. */
-.file-body.has-anchors { position: relative; }
 .anchor-layer, .sel-layer {
   position: absolute;
   inset: 0;
@@ -1161,7 +1164,6 @@ button.fedit.on {
 /* stripe layer for painted fragments: same technique as .sel-layer but
    anchored to the file body (offsets measured against ITS rect) */
 .frag-layer { position: absolute; inset: 0; pointer-events: none; z-index: 5; }
-.file-body:has(.frag-layer) { position: relative; }
 .frag-stripe {
   position: absolute;
   border-radius: 2px;
@@ -1177,7 +1179,6 @@ button.fedit.on {
    (thick outline + solid shim), red words on the deleted row, green words on
    the added row. */
 .wc-layer { position: absolute; inset: 0; pointer-events: none; z-index: 4; }
-.file-body:has(.wc-layer) { position: relative; }
 /* The box uses the REAL GREEN/RED of the diff (sampled from the row by JS into
    --wc-green/--wc-red) and stands out against the background: on black, an
    opacity only DIMS the color (blends toward black), so the fill is computed

@@ -567,6 +567,24 @@ verbatim. The header names the scope (mode/turn/commit). The skill
 with `# Code comments:` (the app's native cards). The panel's 💬 are the
 anchored questions, collapsed over their line.
 
+**A draft is frozen while it holds the keyboard.** The reactive refresh stands
+down while a composer has focus (the same deferral the ✏️ editor uses): a live
+write can neither rebuild the rows under the box nor move it. When the box
+blurs or closes, one trailing render applies and each open draft is re-hung
+against the SAME row text it was anchored to (line numbers shift when lines
+above are inserted or deleted); an anchored draft returns to its `.file-body`,
+never to the section's end. `refresh()` also drops an in-flight payload if a
+composer takes focus while it is being read. `.file-body` is always
+`position: relative` — the coordinate space of the composer and of every
+overlay layer.
+
+**The reader's line is a scroll anchor.** `renderAll()` captures the first row
+visible at the top of `#root` (path + row text + screen offset) before the
+rebuild, and after it scrolls by exactly the height the content above gained
+or lost: an agent insertion/deletion above the viewport never moves the line
+being read. The text match survives renumbering; the line number is the
+fallback when the line itself changed.
+
 ---
 
 ## 10. Design decisions (the why, with the history)

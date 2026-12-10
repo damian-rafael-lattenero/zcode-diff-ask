@@ -1360,17 +1360,49 @@ function spanForRange(entry, range, baseSpan, origEnd) {
   return first === -1 ? undefined : { first, last };
 }
 
+// A row's side and its code text — the identity a draft/reading anchor keeps
+// across a rebuild (rowNewText strips the struck original from a paired row).
+const READ_ANCHOR_TEXT = 160;
+const rowSide = (row) => (row.dataset.lineType === "change-deletion" ? "deletions" : "additions");
+const anchorTextOf = (row) => rowNewText(row).trim().slice(0, READ_ANCHOR_TEXT);
+
 // The composer appears RIGHT BELOW the selected line (context in
-// view), not at the bottom of the file. Hidden row → fallback to the body's bottom.
-function positionComposerAtRow(entry, card, row) {
+// view), not at the bottom of the file. Hidden row → the body's top.
+// The row rides the card's dataset: a rebuilt file body re-hangs the draft
+// under the SAME line in the fresh rows, never at a stale pixel offset.
+// `scroll: false` on a re-hang — a live refresh must not move the reader.
+function positionComposerAtRow(entry, card, row, { scroll = true } = {}) {
   entry.body.appendChild(card);
   card.classList.add("anchored");
+  if (row) {
+    card.dataset.anchorLine = row.dataset.line ?? "";
+    card.dataset.anchorSide = row.dataset.lineType === "change-deletion" ? "deletions" : "additions";
+    card.dataset.anchorText = anchorTextOf(row); // survives an insertion above it
+  } else {
+    delete card.dataset.anchorLine;
+    delete card.dataset.anchorSide;
+    delete card.dataset.anchorText;
+  }
   const bodyRect = entry.body.getBoundingClientRect();
   const top = row
     ? row.getBoundingClientRect().bottom - bodyRect.top + 6
     : 4; // no row (file ＋): glued to the top of the body, under the head
   card.style.top = `${top}px`;
-  card.scrollIntoView({ block: "nearest" });
+  if (scroll) card.scrollIntoView({ block: "nearest" });
+}
+
+// A rebuilt body (or one that just hydrated its rows) re-finds each open
+// anchored draft's line. A card under the user's fingers stays where it is.
+function reanchorComposers(entry) {
+  for (const card of entry.section.querySelectorAll(".composer.anchored")) {
+    if (!card.dataset.anchorLine || card.contains(document.activeElement)) continue;
+    const row = rowForAnchor(entry, {
+      line: Number(card.dataset.anchorLine),
+      side: card.dataset.anchorSide ?? "additions",
+      text: card.dataset.anchorText ?? "",
+    });
+    if (row) positionComposerAtRow(entry, card, row, { scroll: false });
+  }
 }
 
 
@@ -1415,7 +1447,7 @@ function openComposer(entry, path, range, opts = {}) {
   const ta = card.querySelector("textarea");
   const ask = card.querySelector(".ask");
   const close = () => {
-    card.remove();
+    removeComposer(card);
     entry.fd?.setSelectedLines(null);
   };
   card.querySelector(".close").onclick = close;
@@ -1441,6 +1473,31 @@ function openComposer(entry, path, range, opts = {}) {
 function closeComposer(entry) {
   entry.section.querySelectorAll(".composer").forEach((n) => n.remove());
 }
+
+// A composer holds the user's keystrokes: the reactive refresh stands down
+// (see refresh()) until the box loses focus or closes, so a live change can
+// never rebuild the rows and move the box out from under the words being
+// typed. Closing the last one applies the refresh that was deferred.
+function composerFocused() {
+  return Boolean(document.activeElement?.closest?.(".composer"));
+}
+function replayComposerRefresh() {
+  if (composerFocused() || !pendingRefresh) return;
+  pendingRefresh = false;
+  refresh();
+}
+function removeComposer(card) {
+  card.remove();
+  replayComposerRefresh();
+}
+// Focus can travel INSIDE a card (textarea → "hasta" → buttons): only a real
+// exit re-arms the deferred refresh. (A card removed while focused may not
+// fire focusout — removeComposer covers that path.)
+document.addEventListener("focusout", (e) => {
+  if (!e.target?.closest?.(".composer")) return;
+  if (composerFocused()) return;
+  replayComposerRefresh();
+});
 
 // ------------------------------------------------------------ selection
 // ONE single selection model: the gutter CHECKBOXES (0.2.15). Click = add or
@@ -2799,7 +2856,7 @@ async function openFragComposer(entry) {
   const ta = card.querySelector("textarea");
   ta.placeholder = `Ask about ${frags.length} painted fragment${frags.length === 1 ? "" : "s"}…`;
   entry.section.appendChild(card);
-  const close = () => card.remove();
+  const close = () => removeComposer(card);
   card.querySelector(".close").onclick = close;
   card.querySelector(".cancel").onclick = close;
   const submit = () => {
@@ -2890,7 +2947,7 @@ function miniNotice(msg) {
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
   const composer = document.querySelector(".composer");
-  if (composer) { composer.remove(); return; }
+  if (composer) { removeComposer(composer); return; }
   const fb = document.getElementById("findbar");
   if (fb && !fb.hidden) { closeFindbar(); return; }
   const entry = lastPaintedEntry && rendered.get(lastPaintedEntry.path) ? lastPaintedEntry : null;
@@ -3065,7 +3122,7 @@ function openComposerMulti(entry) {
   card.querySelector(".anchor").textContent = `${entry.path}:${lines}`;
   const ta = card.querySelector("textarea");
   ta.placeholder = `Ask about lines ${lines}…`;
-  const close = () => card.remove();
+  const close = () => removeComposer(card);
   card.querySelector(".close").onclick = close;
   card.querySelector(".cancel").onclick = close;
   function submit() {
@@ -3145,7 +3202,6 @@ function attachStructureObserver(entry) {
 function ensureLayer(entry) {
   let layer = entry.body.querySelector(".anchor-layer");
   if (!layer) {
-    entry.body.classList.add("has-anchors");
     layer = document.createElement("div");
     layer.className = "anchor-layer";
     entry.body.appendChild(layer);
@@ -3177,6 +3233,32 @@ function addHeadChip(entry, i, note) {
   chip.title = note ? `${a.path}:${a.lines} (line not visible — expand it)` : `${a.path} · file`;
   chip.onclick = () => openInlineEditor(i, chip);
   entry.section.querySelector(".file-head .fplus").after(chip);
+}
+
+// Resolve a saved reading/draft anchor against the CURRENT rows: the same
+// TEXT wins (an insertion/deletion above moved its NUMBER, not what the user
+// reads; duplicate lines resolve to the closest number), then the line
+// number, then the nearest surviving line of that side.
+function rowForAnchor(entry, anchor) {
+  const rows = contentRowsOf(entry);
+  if (!rows.length) return null;
+  let row = null;
+  if (anchor.text) {
+    for (const r of rows) {
+      if (rowSide(r) !== anchor.side || anchorTextOf(r) !== anchor.text) continue;
+      if (!row || Math.abs(Number(r.dataset.line) - anchor.line) < Math.abs(Number(row.dataset.line) - anchor.line))
+        row = r;
+    }
+  }
+  if (!row) row = findRow(entry, anchor.line, anchor.side);
+  if (!row) {
+    for (const r of rows) {
+      if (rowSide(r) !== anchor.side) continue;
+      if (!row || Math.abs(Number(r.dataset.line) - anchor.line) < Math.abs(Number(row.dataset.line) - anchor.line))
+        row = r;
+    }
+  }
+  return row;
 }
 
 function renderAnchors() {
@@ -3252,17 +3334,24 @@ document.getElementById("root").addEventListener("scroll", () => {
 // DRAFTS that survive a refresh (URGENT Damian 28/10: "I am
 // typing and if a new change shows up it wipes my box and what
 // I wrote" [translated]): clearRendered destroys the sections and with them the open
-// composers — they are stashed with their file and renderAll RE-HANGS them in the
-// new section, text and focus included. Typing while the folder
-// changes has to be possible.
-let keptComposers = []; // { path, node, focus }
+// composers — they are stashed with their file and renderAll RE-HANGS each one
+// in the container it came from (the file body for an anchored draft, the
+// section otherwise), text, caret and focus included. Typing while the
+// folder changes has to be possible.
+let keptComposers = []; // { path, node, home, line, side, focus, sel }
 function stashComposersOf(entry) {
   for (const card of entry.section.querySelectorAll(".composer")) {
     const ta = card.querySelector("textarea");
+    const focused = Boolean(ta) && card.contains(document.activeElement);
     keptComposers.push({
       path: entry.path,
       node: card,
-      focus: document.activeElement && card.contains(document.activeElement) ? ta : null,
+      home: card.classList.contains("anchored") ? "body" : "section",
+      line: card.dataset.anchorLine ?? "",
+      side: card.dataset.anchorSide ?? "additions",
+      text: card.dataset.anchorText ?? "",
+      focus: focused ? ta : null,
+      sel: focused ? [ta.selectionStart, ta.selectionEnd] : null,
     });
   }
 }
@@ -3462,9 +3551,19 @@ function paintListSkeleton(root) {
   root.appendChild(list);
 }
 
+// A content (re)load rebuilds the body from scratch: an open draft living in
+// it must survive the clear — it is re-appended here and re-anchored by
+// hydrateFileDiff once the fresh rows exist.
+function clearBodyKeepingDrafts(entry) {
+  if (!entry.body) return;
+  const drafts = [...entry.body.querySelectorAll(".composer")];
+  entry.body.textContent = "";
+  for (const card of drafts) entry.body.appendChild(card);
+}
+
 function paintBodySkeleton(entry) {
   if (!entry.body) return;
-  entry.body.textContent = "";
+  clearBodyKeepingDrafts(entry);
   const box = document.createElement("div");
   box.className = "sk-body";
   for (let i = 0; i < 6; i++) box.appendChild(skLine(i % 3 === 0 ? "w40" : i % 3 === 1 ? "w85" : "w70"));
@@ -3473,7 +3572,7 @@ function paintBodySkeleton(entry) {
 
 function paintBodyError(entry, err) {
   if (!entry.body) return;
-  entry.body.textContent = "";
+  clearBodyKeepingDrafts(entry);
   const box = document.createElement("div");
   box.className = "plain-note";
   box.textContent = `I could not load this file's content (${err?.message ?? err}).`;
@@ -3513,7 +3612,7 @@ function loadFileContent(entry) {
     rememberFileContent(key, cached); // LRU touch
     mergeFileContent(entry, cached);
     entry.contentState = "ready";
-    if (entry.body) entry.body.textContent = "";
+    clearBodyKeepingDrafts(entry);
     if (!entry.section.classList.contains("collapsed")) hydrateFileDiff(entry);
     return null;
   }
@@ -3532,7 +3631,7 @@ function loadFileContent(entry) {
       if (rendered.get(entry.path) === entry) {
         mergeFileContent(entry, c);
         entry.contentState = "ready";
-        entry.body.textContent = "";
+        clearBodyKeepingDrafts(entry);
         if (!entry.section.classList.contains("collapsed")) hydrateFileDiff(entry);
       }
     })
@@ -4011,6 +4110,7 @@ function hydrateFileDiff(entry) {
     fd.setThemeType(theme);
     attachStructureObserver(entry);
     if (hlLang) scheduleHighlight(entry, hlLang);
+    reanchorComposers(entry); // a draft re-hung before these rows existed
     const _r2 = performance.now();
     entry._hydrateMs = { render: Math.round(_r1 - _r0), hl: 0, total: Math.round(_r2 - _r0) };
     window.__DA_LAST_HYDRATE = { path: f.path, ...entry._hydrateMs, at: Date.now() };
@@ -4043,6 +4143,7 @@ function hydrateFileDiff(entry) {
   // Patch-only entries paint from their rows (0.23.0): same deferred pass as
   // the full-content branch above.
   if (hlLang) scheduleHighlight(entry, hlLang);
+  reanchorComposers(entry);
 }
 
 // Collapse DESTROYS the FileDiff: memory stays bounded by the expanded set
@@ -4081,7 +4182,7 @@ function openComposerFile(entry, path, summary) {
   anchor.textContent = `${path} · file`;
   const ta = card.querySelector("textarea");
   const ask = card.querySelector(".ask");
-  const close = () => card.remove();
+  const close = () => removeComposer(card);
   card.querySelector(".close").onclick = close;
   card.querySelector(".cancel").onclick = close;
   function submit() {
@@ -4234,8 +4335,57 @@ function renderRepoError(root, message) {
   root.appendChild(box);
 }
 
+// ------------------------------------------------------ reading anchor
+// A live change must not yank the reader. The marker is the first row visible
+// at the top of #root; after the rebuild the scroll is placed so that SAME
+// row sits at the same viewport offset (see rowForAnchor for how the row is
+// found again by TEXT, then line number).
+let lastReadAnchor = null;
+
+function captureReadAnchor() {
+  const root = document.getElementById("root");
+  if (!root || !rendered.size) return null;
+  const rootRect = root.getBoundingClientRect();
+  for (const entry of rendered.values()) {
+    if (!entry.fd || entry.edit) continue; // the ✏️ editor is pierre's territory
+    const sectionRect = entry.section.getBoundingClientRect();
+    if (sectionRect.bottom <= rootRect.top) continue; // the whole file is above
+    if (sectionRect.top >= rootRect.bottom) break;    // the rest starts below
+    for (const row of contentRowsOf(entry)) {
+      const r = row.getBoundingClientRect();
+      if (r.bottom <= rootRect.top) continue; // above the viewport
+      if (r.top >= rootRect.bottom) break;    // this entry starts below it
+      return {
+        path: entry.path,
+        line: Number(row.dataset.line),
+        side: rowSide(row),
+        text: anchorTextOf(row),
+        offset: r.top - rootRect.top,
+        scrollTop: root.scrollTop,
+      };
+    }
+  }
+  return { path: null, scrollTop: root.scrollTop };
+}
+
+function restoreReadAnchor(anchor) {
+  const root = document.getElementById("root");
+  if (!root || !anchor) return;
+  const e = anchor.path ? rendered.get(anchor.path) : null;
+  const row = e?.fd ? rowForAnchor(e, anchor) : null;
+  // The row must keep its SCREEN offset: content above it may have grown or
+  // shrunk, so the scroll moves by exactly that difference. Measured against
+  // the CURRENT scrollTop — emptying #root may have clamped it meanwhile.
+  const target = row
+    ? root.scrollTop + (row.getBoundingClientRect().top - root.getBoundingClientRect().top) - anchor.offset
+    : anchor.scrollTop;
+  lastReadAnchor = { ...anchor, kept: row ? Number(row.dataset.line) : null, scrollTop: target };
+  root.scrollTop = target;
+}
+
 function renderAll() {
   renderTick++;
+  const readAnchor = captureReadAnchor();
   // Reconcile BEFORE clearing: entries whose file content is byte-identical
   // survive (their mounted FileDiff is the expensive part). Error/empty
   // payloads keep nothing (files = []) and clear fully, as before.
@@ -4533,25 +4683,40 @@ function renderAll() {
     for (const f of diffData.files) emitFileSection(f);
   }
   applyLineFilter();
-  // DRAFTS (see keptComposers): the open composers go back to their
-  // section — text, listeners and focus untouched. If the file left the
-  // diff (it was reverted whole), the question lost its anchor: it is dropped.
+  // DRAFTS (see keptComposers): each open composer goes back to the
+  // container it came from — the file body for an anchored one, re-hung
+  // under its line in the FRESH rows; the section otherwise. Text, listeners
+  // and focus untouched. A kept section never moves its own card. If the file
+  // left the diff (it was reverted whole), the question lost its anchor: it
+  // is dropped.
   if (keptComposers.length) {
     const refocus = keptComposers.find((k) => k.focus);
     for (const k of keptComposers) {
       const e = rendered.get(k.path);
-      if (e) e.section.appendChild(k.node);
-      else k.node.remove();
+      if (!e) { k.node.remove(); continue; }
+      const home = k.home === "body" ? e.body : e.section;
+      if (k.node.parentElement === home) continue; // kept section: already home
+      if (k.home === "body") {
+        const row = k.line ? rowForAnchor(e, { line: Number(k.line), side: k.side, text: k.text }) : null;
+        positionComposerAtRow(e, k.node, row, { scroll: false });
+      } else {
+        home.appendChild(k.node);
+      }
     }
     keptComposers = [];
     if (refocus) {
-      const ta = refocus.focus;
+      const { focus: ta, sel } = refocus;
       requestAnimationFrame(() => {
-        ta.focus();
-        try { ta.setSelectionRange(ta.value.length, ta.value.length); } catch { /* input type raro */ }
+        ta.focus({ preventScroll: true });
+        const max = ta.value.length;
+        const [a, b] = sel ?? [max, max];
+        try { ta.setSelectionRange(Math.min(a, max), Math.min(b, max)); } catch { /* non-text input */ }
       });
     }
   }
+  // The reader's line keeps its screen offset across the rebuild (a live
+  // change above the viewport must not move what is being read).
+  restoreReadAnchor(readAnchor);
   // re-render: restore overlays/paint modes (they survive by path)
   for (const [p] of fragSel) {
     const e = rendered.get(p);
@@ -5154,10 +5319,12 @@ let renderTick = 0;
 
 async function refresh(explicit = false) {
   refreshCalls++;
-  // The editor does not survive a re-render: while an edit session is open,
-  // the REACTIVE refresh is deferred (it is applied once editing ends). The
-  // explicit one (⟳, mode change) saves everything, closes sessions, goes on.
-  if (!explicit && editingCount() > 0) {
+  // The editor and an open composer both hold the keyboard: a render would
+  // replace the DOM under them (the editor's rows, the draft's box and its
+  // caret). The REACTIVE refresh is deferred for either (and applied when the
+  // last one ends). The explicit one (⟳, mode change) saves everything,
+  // closes sessions, goes on.
+  if (!explicit && (editingCount() > 0 || composerFocused())) {
     pendingRefresh = true;
     return;
   }
@@ -5217,6 +5384,13 @@ async function refresh(explicit = false) {
       for (let hop = 0; hop < 2; hop++) {
         const res = await withTimeout(app.readServerResource({ uri }), "diff");
         if (isStale(gen)) return; // a newer refresh owns the UI now
+        // A composer took the keyboard while this read was in flight: the
+        // payload could predate the draft's rows — never paint under it.
+        // The trailing refresh re-reads once the box closes or blurs.
+        if (!explicit && composerFocused()) {
+          pendingRefresh = true;
+          return;
+        }
         const raw = res?.contents?.[0]?.text ?? "{}";
         lastRaw = raw;
         rememberView(uri, raw);
@@ -5373,6 +5547,7 @@ if (window.__DA_TEST__) {
     set wsChosen(v) { wsChosen = Boolean(v); },
     get refreshCalls() { return refreshCalls; },
     get renderTick() { return renderTick; },
+    get readAnchor() { return lastReadAnchor; },
     get refreshBusy() { return Boolean(refreshInFlight); },
     get busy() { return busyCount; },
     get fileContents() { return fileContents; },
