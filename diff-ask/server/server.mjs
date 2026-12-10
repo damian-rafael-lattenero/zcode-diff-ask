@@ -29,7 +29,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import zlib from "node:zlib";
 import { foldTurnEvent, reopenWindows, sliceByWindow, TURN_OPEN_MAX_MS, PROMPT_MAX, REPLY_MAX, TURN_LANES_CAP } from "./turn-fold.mjs";
 import { appTurnFiles, appTurnRecords, appTurnRecordsAll, artifactsRoot } from "./app-store.mjs";
-import { applyStopDecisions } from "./turn-continuations.mjs";
+import { applyTurnDecisions } from "./turn-continuations.mjs";
 import { catBatchShow } from "./git-batch.mjs";
 import { createReviewStore, reviewSigOf, statSig } from "./review-store.mjs";
 
@@ -1569,48 +1569,95 @@ function tombstoneTurn(rec) {
   deletedCache = null;
 }
 
-// ---- the Stop question (0.24.0) ------------------------------------------
-// The user pressed Stop: the turn's last assistant message is the fork's
-// cancelled marker, and the panel asks "same turn or new?". The answer is a
-// DECISION keyed by the app turnId. `same` folds the session's next turn into
-// this one (turn-continuations.mjs); `new` only silences the question. The
-// decision can arrive before the next prompt exists: the fold links it the
-// moment it appears, so no "pending" state is needed.
-const STOP_DECISIONS = path.join(DA_STATE_DIR, "turn-decisions.json");
-let decisionsCache = null; // { mtimeMs, rows }
+// ---- turn boundaries (0.25.0) ---------------------------------------------
+// A Diff Ask turn is a CHAIN of atomic app turns (one ZCode turnId each), not
+// one turnId. The owner owns the end: an answer to the panel's question, or
+// the fixed "New turn" button, which records a CUT at the press instant. From
+// `joinFromMs` (the first run of this version) on, an undecided boundary
+// CONTINUES, so a unit of work stays one turn until the owner says so; older
+// boundaries stay split, so the upgrade never rewrites history. State v2:
+// { v:2, joinFromMs, decisions:[{sid,turnId,same,atMs}], cuts:[{sid,atMs}] }.
+// v1 files (0.24.0, decisions only) migrate in place.
+const TURN_STATE_FILE = path.join(DA_STATE_DIR, "turn-decisions.json");
+let turnStateCache = null; // { key, state }
 
-function decisionRows() {
+function readTurnState() {
+  let key = "missing";
+  let state = { v: 2, joinFromMs: null, decisions: [], cuts: [] };
   try {
-    const st = fs.statSync(STOP_DECISIONS);
-    if (decisionsCache?.mtimeMs === st.mtimeMs) return decisionsCache.rows;
-    const raw = JSON.parse(fs.readFileSync(STOP_DECISIONS, "utf8"));
-    const rows = Array.isArray(raw?.decisions) ? raw.decisions : Array.isArray(raw) ? raw : [];
-    decisionsCache = { mtimeMs: st.mtimeMs, rows };
-    return rows;
+    const st = fs.statSync(TURN_STATE_FILE);
+    key = `${st.mtimeMs}:${st.size}`;
+    if (turnStateCache?.key === key) return turnStateCache.state;
+    const raw = JSON.parse(fs.readFileSync(TURN_STATE_FILE, "utf8"));
+    state = {
+      v: 2,
+      joinFromMs: Number.isFinite(Number(raw?.joinFromMs)) ? Number(raw.joinFromMs) : null,
+      decisions: Array.isArray(raw?.decisions) ? raw.decisions : Array.isArray(raw) ? raw : [],
+      cuts: Array.isArray(raw?.cuts) ? raw.cuts : [],
+    };
   } catch {
-    return [];
+    /* missing or unreadable: the empty state; the epoch is set below */
+  }
+  turnStateCache = { key, state };
+  return state;
+}
+
+function writeTurnState(state) {
+  fs.mkdirSync(DA_STATE_DIR, { recursive: true });
+  fs.writeFileSync(TURN_STATE_FILE, JSON.stringify({ v: 2, ...state }));
+  turnStateCache = null;
+}
+
+// The epoch exists once per install: the first read after this version writes
+// it. If the state dir cannot be written, default-continuation stays OFF —
+// silently merging history is worse than asking.
+function turnState() {
+  const state = readTurnState();
+  if (Number.isFinite(state.joinFromMs)) return state;
+  const next = { ...state, v: 2, joinFromMs: Date.now() };
+  try {
+    writeTurnState(next);
+    return next;
+  } catch {
+    return { ...next, joinFromMs: Infinity };
   }
 }
 
-function recordStopDecision({ sid, turnId, same }) {
-  const rows = [
-    ...decisionRows().filter((d) => !(d.sid === sid && d.turnId === turnId)),
+function recordTurnDecision({ sid, turnId, same }) {
+  const state = turnState();
+  const decisions = [
+    ...state.decisions.filter((d) => !(String(d.sid ?? "") === sid && String(d.turnId ?? "") === turnId)),
     { sid, turnId, same: Boolean(same), atMs: Date.now() },
   ];
-  fs.mkdirSync(DA_STATE_DIR, { recursive: true });
-  fs.writeFileSync(STOP_DECISIONS, JSON.stringify({ v: 1, decisions: rows }));
-  decisionsCache = null;
+  writeTurnState({ ...state, decisions });
 }
 
-const decisionKey = (sid, turnId) => `${sid}\0${turnId}`;
-function decidedStops() {
-  return new Set(decisionRows().map((d) => decisionKey(String(d.sid ?? ""), String(d.turnId ?? ""))));
+function recordTurnCut({ sid, atMs = Date.now() }) {
+  const state = turnState();
+  writeTurnState({ ...state, cuts: [...state.cuts, { sid, atMs }] });
 }
 
-function foldStopDecisions(records) {
-  const decisions = decisionRows();
-  if (!decisions.length) return records;
-  return applyStopDecisions(records, decisions).records;
+function foldTurnDecisions(records) {
+  return applyTurnDecisions(records, turnState()).records;
+}
+
+// The boundary the panel asks about: after the chain's LAST member while its
+// new prompt is running (the live row), or the newest boundary INSIDE the
+// chain once the successor landed. A cut after the last member's start closes
+// the chain — the owner already said "new turn" — so nothing is pending.
+function pendingBoundary(rec, live, state) {
+  const keys = Array.isArray(rec.memberKeys) ? rec.memberKeys : [];
+  if (!keys.length) return null;
+  const sid = String(rec.sid ?? "");
+  const lastStart = Date.parse(rec.lastStartedAt ?? rec.startedAt ?? "") || 0;
+  if ((state.cuts ?? []).some((c) => String(c.sid ?? "") === sid && Number(c.atMs) > lastStart)) return null;
+  const running = live && String(live.sid ?? "") === sid && live.startMs > lastStart;
+  const key = running ? keys.at(-1) : keys.length >= 2 ? keys.at(-2) : null;
+  if (!key) return null;
+  const decided = (state.decisions ?? []).some(
+    (d) => String(d.sid ?? "") === sid && String(d.turnId ?? "") === key,
+  );
+  return { key, decided, running: Boolean(running) };
 }
 
 // The tap's record and the app's record of the same turn are two witnesses of
@@ -1659,18 +1706,30 @@ async function sidTurnsAsync(scopeSid) {
   const tap = sidTurns(scopeSid);
   if (!sid) return tap.filter((t) => !isDeletedTurn(t));
   const app = (await appTurnRecords({ sid })) ?? [];
-  return foldStopDecisions(mergeTurnSources(tap, app))
+  return foldTurnDecisions(mergeTurnSources(tap, app))
     .filter((t) => !isDeletedTurn(t))
     .sort((a, b) => Date.parse(b.stoppedAt) - Date.parse(a.stoppedAt));
 }
 
+// A running turn of the panel's own session is the LIVE row, never a chain
+// member. Excluding it BEFORE the fold is what keeps the previous work on the
+// list while the new prompt runs: folding it first made the post-fold filter
+// drop the whole chain (the running member spoiled the chain's stop).
+function isRunningRecord(rec, live) {
+  if (!live || String(rec.sid ?? "") !== String(live.sid ?? "")) return false;
+  return (Date.parse(rec.stoppedAt ?? "") || 0) > live.startMs + 2000;
+}
+
 // The Turns tab is the history of the whole app (0.24.0): every task's turns,
 // not only the calling session's (the bot mirror drives its own session, and
-// its turns are exactly as real as a desktop prompt's).
-async function allTurnsAsync() {
+// its turns are exactly as real as a desktop prompt's). liveSid excludes that
+// session's running turn — the panel already shows it as the live row.
+async function allTurnsAsync({ liveSid = "" } = {}) {
   const tap = readTurnFiles();
   const app = (await appTurnRecordsAll()) ?? [];
-  return foldStopDecisions(mergeTurnSources(tap, app))
+  const live = liveSid ? liveLane(liveSid) : null;
+  const raw = mergeTurnSources(tap, app);
+  return foldTurnDecisions(live ? raw.filter((r) => !isRunningRecord(r, live)) : raw)
     .filter((t) => !isDeletedTurn(t))
     .sort((a, b) => Date.parse(b.stoppedAt) - Date.parse(a.stoppedAt));
 }
@@ -1978,9 +2037,16 @@ async function buildTurnBundle(id, { workspace = activeWorkspace, resolveFocus =
     rec = { id: "latest", workspace: lane.cwd, prompt: lane.prompt, reply: "", startedAt, stoppedAt };
   } else {
     // Every task's turns: a turn opened in another session (the bot mirror,
-    // a background wake-up) is a real turn and its id must resolve here.
-    const saved = await allTurnsAsync();
-    rec = saved.find((t) => t.id === id) ?? null;
+    // a background wake-up) is a real turn and its id must resolve here. The
+    // panel's own running turn is the live row, never a folded member — the
+    // same exclusion listTurns used to count its files.
+    const saved = await allTurnsAsync({ liveSid: liveLane(sid)?.sid ?? "" });
+    // A turnId inside a chain resolves to the chain: the fork's end-of-turn
+    // file click names the CONTRIBUTION's turnId, and folding it must not make
+    // the click land on "unknown turn".
+    rec = saved.find((t) => t.id === id)
+      ?? saved.find((t) => (t.memberIds ?? []).includes(id) || (t.memberKeys ?? []).includes(id))
+      ?? null;
     if (!rec && id === "latest") {
       // no open turn (for this session): THIS session's last saved turn —
       // never another task's.
@@ -2234,36 +2300,32 @@ export async function listTurns({ skip = 0, limit = TURN_PAGE, sid: scopeSid } =
   // turn is "live" for this panel.
   const sid = scopeSid || currentSid();
   const live = await liveTurn(sid);
-  const recs = (await allTurnsAsync()).filter((r) => {
-    // The running turn is ALREADY the live row. A record of THIS session is
-    // that turn when it is still growing past the prompt: its end sits after
-    // the live start. The turn it superseded ends AT the prompt (the fold
-    // stamps that exact stop) and stays listed.
-    if (!live) return true;
-    if (String(r.sid ?? "") !== String(live.sid ?? "")) return true;
-    const e = Date.parse(r.stoppedAt ?? "") || 0;
-    return e <= live.startMs + 2000;
-  });
+  // The running turn of THIS panel's session is the live row (allTurnsAsync
+  // excludes it before the fold); every other task's turns are plain history.
+  const recs = await allTurnsAsync({ liveSid: live?.sid ?? "" });
   const total = recs.length + (live ? 1 : 0);
   const from = Math.max(0, Math.min(Number(skip) || 0, total));
   const lim = Math.max(1, Math.min(Number(limit) || TURN_PAGE, 100));
   const preview = (s) => String(s ?? "").split("\n")[0].slice(0, TURN_PREVIEW_MAX);
   const taskOf = (t) => String(t.taskTitle || (t.workspace ? path.basename(String(t.workspace)) : ""));
-  // The Stop question belongs to a session's NEWEST stopped turn: older stops
-  // are history once later work went on (the store holds 100+), and the newest
-  // answer is the one whose continuation is still open. An undecided turn
-  // keeps asking even after the next prompt arrived — that prompt is exactly
-  // what the answer folds.
-  const decided = decidedStops();
-  const latestStopped = new Map(); // sid → the newest cancelled record's id
+  // One open turn per session asks: the chain that contains the newest start.
+  // Its pending boundary is the newest new start — the live row while it runs,
+  // or the last member that landed once it stopped. Older chains are history:
+  // their boundaries were answered, cut, or defaulted.
+  const state = turnState();
+  const newestBySid = new Map();
   for (const r of recs) {
-    if (!r.cancelled || latestStopped.has(r.sid)) continue;
-    latestStopped.set(r.sid, r.id);
+    const k = String(r.sid ?? "");
+    const at = Date.parse(r.lastStartedAt ?? r.startedAt ?? "") || 0;
+    const cur = newestBySid.get(k);
+    if (!cur || at > (Date.parse(cur.lastStartedAt ?? cur.startedAt ?? "") || 0)) newestBySid.set(k, r);
   }
-  const stopQuestion = (t) =>
-    Boolean(t.cancelled) &&
-    latestStopped.get(t.sid) === t.id &&
-    !decided.has(decisionKey(String(t.sid ?? ""), String(t.appTurnId ?? t.id)));
+  const ask = new Set(); // the open chains whose newest boundary waits
+  for (const r of recs) {
+    if (newestBySid.get(String(r.sid ?? "")) !== r) continue;
+    const p = pendingBoundary(r, live, state);
+    if (p && !p.decided) ask.add(r);
+  }
   const at = async (i) => {
     if (live && i === 0)
       return {
@@ -2279,7 +2341,7 @@ export async function listTurns({ skip = 0, limit = TURN_PAGE, sid: scopeSid } =
         isLive: true,
         interrupted: false,
         cancelled: false,
-        needsStopDecision: false,
+        needsTurnDecision: false,
       };
     const t = recs[i - (live ? 1 : 0)];
     // The row counts what the turn's view will show (0.10.10): the app's
@@ -2298,7 +2360,7 @@ export async function listTurns({ skip = 0, limit = TURN_PAGE, sid: scopeSid } =
       isLive: false,
       interrupted: Boolean(t.interrupted),
       cancelled: Boolean(t.cancelled),
-      needsStopDecision: stopQuestion(t),
+      needsTurnDecision: ask.has(t),
     };
   };
   const turns = [];
@@ -2310,7 +2372,8 @@ export async function listTurns({ skip = 0, limit = TURN_PAGE, sid: scopeSid } =
 
 export async function deleteTurn(id, { workspace = activeWorkspace } = {}) {
   await inboxLane.catch(() => {}); // no in-flight finalize may resurrect the file
-  const rec = (await allTurnsAsync()).find((t) => t.id === id);
+  const liveSid = currentSid();
+  const rec = (await allTurnsAsync({ liveSid })).find((t) => t.id === id);
   if (!rec) return { error: "unknown_turn", message: `I could not find turn "${id}".` };
   try {
     fs.rmSync(path.join(TURNS2_DIR, `${rec.id}.json`), { force: true });
@@ -2318,25 +2381,41 @@ export async function deleteTurn(id, { workspace = activeWorkspace } = {}) {
   // A turn the app derived has no tap file: the tombstone (by window) hides it
   // and any tap record of the same window, so neither representation comes back.
   tombstoneTurn(rec);
-  return { ok: true, remaining: (await allTurnsAsync()).length };
+  return { ok: true, remaining: (await allTurnsAsync({ liveSid })).length };
 }
 
 /**
- * The panel's answer to the Stop question: "same turn" folds the session's
- * next turn into this one (its files, span and final answer join the record);
- * "new" only silences the question. Keyed by the app turnId, so a tap record
- * and its app record answer identically.
+ * The panel's answer to the turn question: "same" continues the open turn,
+ * "new" cuts the newest new start out of it. The decision is keyed by the
+ * PREDECESSOR of that start — the chain's last member while the prompt runs,
+ * the second-to-last once the successor landed — so the fold applies it to
+ * exactly that boundary.
  */
 export async function mergeTurns({ turn, same = false } = {}) {
-  const rec = (await allTurnsAsync()).find((t) => t.id === String(turn ?? ""));
+  const liveSid = currentSid();
+  const rec = (await allTurnsAsync({ liveSid })).find((t) => t.id === String(turn ?? ""));
   if (!rec) return { error: "unknown_turn", message: `I could not find turn "${turn}".` };
-  recordStopDecision({
-    sid: String(rec.sid ?? ""),
-    turnId: String(rec.appTurnId ?? rec.id),
-    same: Boolean(same),
-  });
+  const state = turnState();
+  const pending = pendingBoundary(rec, liveSid ? liveLane(liveSid) : null, state);
+  const keys = rec.memberKeys ?? [];
+  const boundary = pending?.key ?? keys.at(-1) ?? String(rec.appTurnId ?? rec.id);
+  recordTurnDecision({ sid: String(rec.sid ?? ""), turnId: String(boundary), same: Boolean(same) });
   for (const uri of subs) sendNotification("notifications/resources/updated", { uri });
-  return { ok: true, turn: rec.id, same: Boolean(same) };
+  return { ok: true, turn: rec.id, same: Boolean(same), boundary };
+}
+
+/**
+ * The fixed "New turn" button: cut NOW. Every turn already started stays in
+ * the previous chain — a running turn's record is atomic, so pressing mid-run
+ * keeps it whole there — and the next prompt starts a new one. A manual cut is
+ * not a per-boundary decision: it also closes the open question, which is why
+ * the fold compares the two by their timestamps.
+ */
+export async function startNewTurn({ atMs = Date.now(), sid = currentSid() } = {}) {
+  if (!sid) return { error: "no_session", message: "I could not tell which task this panel belongs to." };
+  recordTurnCut({ sid, atMs });
+  for (const uri of subs) sendNotification("notifications/resources/updated", { uri });
+  return { ok: true, sid, at: new Date(atMs).toISOString() };
 }
 
 export async function clearTurns({ workspace = activeWorkspace } = {}) {
@@ -2817,7 +2896,7 @@ const TOOLS = [
   {
     name: "list_turns",
     description:
-      "List recorded turns (newest first, paginated in small pages — use skip to page deeper): a turn is one ZCode turnId, from the prompt that opened it to its final answer (a mid-turn steer stays in the SAME turn). The list spans EVERY session — the bot mirror's turns and background-task turns included — and each row carries its task label; the OPEN turn of the calling session is the live row. Each entry: id, startedAt/stoppedAt, a PREVIEW of the prompt and the reply, the task, how many repos/worktrees were touched and how many files changed. The first entry may be the OPEN turn (isLive); call get_turn_diff for the full prompt and its files.",
+      "List recorded turns (newest first, paginated in small pages — use skip to page deeper). A Diff Ask turn is a CHAIN of ZCode turnIds: it starts at the first prompt and continues through every following prompt until the owner says 'new' — a mid-turn steer stays in the SAME atomic turn. The list spans EVERY session — the bot mirror's turns and background-task turns included — and each row carries its task label; the OPEN turn of the calling session is the live row. Each entry: id, startedAt/stoppedAt, a PREVIEW of the prompt and the reply, the task, how many repos/worktrees were touched and how many files changed; needsTurnDecision marks the open turn whose newest new start waits for 'same or new?'. The first entry may be the OPEN turn (isLive); call get_turn_diff for the full prompt and its files.",
     inputSchema: {
       type: "object",
       properties: {
@@ -2860,15 +2939,21 @@ const TOOLS = [
   {
     name: "merge_turns",
     description:
-      "Answer the panel's Stop question for a stopped turn. same=true means the NEXT turn of the same session is the same unit of work: its files, span and final answer join this record and it is not listed separately. same=false means it was a new turn (it only silences the question). The panel calls this from the stopped row's buttons.",
+      "Answer the panel's 'same turn or new turn?' question for an open turn. same=true: the newest new prompt continues this turn — its files, span and final answer join the record. same=false: that prompt was a new turn, so it is cut out of this record and stands on its own. The panel calls this from the question's buttons.",
     inputSchema: {
       type: "object",
       properties: {
-        turn: { type: "string", description: "The stopped turn's id (as listed)." },
-        same: { type: "boolean", description: "true = the next turn continues this one; false = new turn." },
+        turn: { type: "string", description: "The open turn's id (the row carrying needsTurnDecision)." },
+        same: { type: "boolean", description: "true = the new prompt continues this turn; false = it is a new turn." },
       },
       required: ["turn", "same"],
     },
+  },
+  {
+    name: "start_new_turn",
+    description:
+      "Start a new turn NOW (the panel's fixed 'New turn' button). Every turn that already started stays in the previous turn — a running turn's record is atomic and stays whole there — and the next prompt opens a new one.",
+    inputSchema: { type: "object", properties: {} },
   },
   {
     name: "write_file",
@@ -3146,8 +3231,22 @@ async function handleRequest(msg) {
                 type: "text",
                 text: data.ok
                   ? data.same
-                    ? "The next turn is folded into this one."
-                    : "Recorded as a new turn."
+                    ? "The new prompt continues this turn."
+                    : "The new prompt is a turn of its own."
+                  : data.message,
+              },
+            ],
+          };
+        }
+        case "start_new_turn": {
+          data = await startNewTurn();
+          return {
+            structuredContent: data,
+            content: [
+              {
+                type: "text",
+                text: data.ok
+                  ? "New turn started: the work so far stays in the previous turn."
                   : data.message,
               },
             ],

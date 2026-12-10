@@ -4243,6 +4243,13 @@ function renderModebar(root) {
       modebar.appendChild(cb);
     }
   }
+  // FIXED action, every view (0.25.0): the owner decides where a turn ends.
+  const nt = document.createElement("button");
+  nt.className = "ghost new-turn";
+  nt.textContent = "＋ New turn";
+  nt.title = "Start a new turn now: everything already started stays in the previous turn";
+  nt.onclick = startNewTurnNow;
+  modebar.appendChild(nt);
   root.appendChild(modebar);
 }
 
@@ -4950,14 +4957,29 @@ async function deleteTurnById(id) {
   }
 }
 
-// The Stop question (0.24.0): the user stopped the turn; the next prompt is
-// either the SAME unit of work (its files join this record) or a new turn.
-async function answerStop(turnId, same) {
+// The turn question (0.25.0): a new prompt is either the SAME unit of work
+// (its files join this record) or a new turn (it is cut out and stands alone).
+async function answerTurnDecision(turnId, same) {
   try {
     const res = await callTool("merge_turns", { turn: turnId, same });
     if (!res?.structuredContent?.ok) throw new Error(res?.structuredContent?.message ?? "could not record");
-    chip(same ? "The next prompt continues this turn." : "The next prompt will be a new turn.");
+    chip(same ? "The new prompt continues this turn." : "The new prompt is a turn of its own.");
     loadTurns(true);
+  } catch (e) {
+    chip(`⚠ ${e?.message ?? e}`);
+  }
+}
+
+// The fixed "New turn" button: cut NOW. Everything that already started stays
+// in the previous turn (a running turn is atomic and stays whole there); the
+// next prompt opens a new one.
+async function startNewTurnNow() {
+  try {
+    const res = await callTool("start_new_turn", {});
+    const data = res?.structuredContent ?? {};
+    if (!data.ok) throw new Error(data.message ?? "could not start a new turn");
+    chip("New turn started — the work so far stays in the previous turn.");
+    if (mode === "turns") loadTurns(true);
   } catch (e) {
     chip(`⚠ ${e?.message ?? e}`);
   }
@@ -5006,7 +5028,7 @@ function renderTurns() {
     if (turnsLoading) return paintListSkeleton(root, "turns");
     const st = document.createElement("div");
     st.className = "state";
-    st.textContent = "No turns yet. Every prompt opens a turn and the final answer closes it: each one lists the files it wrote — every task's turns appear here, each labeled with its task.";
+    st.textContent = "No turns yet. A turn starts at its first prompt and keeps absorbing the next ones until you press 'New turn': each row lists every file it wrote — every task's turns appear here, labeled with its task.";
     root.appendChild(st);
     return;
   }
@@ -5061,21 +5083,21 @@ function renderTurns() {
     // Hover prefetch: the light payload is already here when the click lands.
     row.addEventListener("pointerenter", () => prefetchView(turnViewUri(t.id)));
     list.appendChild(row);
-    if (t.needsStopDecision) {
+    if (t.needsTurnDecision) {
       const ask = document.createElement("div");
-      ask.className = "turn-stop-ask";
+      ask.className = "turn-ask";
       const label = document.createElement("span");
-      label.textContent = "Stopped — was the next prompt the same turn?";
+      label.textContent = "New prompt — same turn or a new one?";
       const sameBtn = document.createElement("button");
       sameBtn.className = "ghost";
       sameBtn.textContent = "↩ Same turn";
-      sameBtn.title = "The next prompt continues this work: its files join this turn";
-      sameBtn.onclick = () => answerStop(t.id, true);
+      sameBtn.title = "The new prompt continues this work: its files join this turn";
+      sameBtn.onclick = () => answerTurnDecision(t.id, true);
       const newBtn = document.createElement("button");
       newBtn.className = "ghost";
       newBtn.textContent = "✕ New turn";
-      newBtn.title = "The next prompt starts a new turn";
-      newBtn.onclick = () => answerStop(t.id, false);
+      newBtn.title = "The new prompt is its own turn: this one ends here";
+      newBtn.onclick = () => answerTurnDecision(t.id, false);
       ask.append(label, sameBtn, newBtn);
       list.appendChild(ask);
     }

@@ -1,8 +1,8 @@
-// A mid-turn steer is NOT a turn (0.24.0, reverting 0.23.2). ZCode keeps the
-// SAME turn running when the user steers — soft ("⏳ Soft steer") or hard
-// ("⚡ Cut and continue") — and every checkpoint it produces still carries the
-// opening message's turnId. These tests run the REAL edges (node:sqlite +
-// artifacts + the tap) against a fake of the app's store.
+// A mid-turn steer is NOT a turn (0.24.0). ZCode keeps the SAME turn running
+// when the user steers — soft ("⏳ Soft steer") or hard ("⚡ Cut and continue")
+// — and every checkpoint it produces still carries the opening message's
+// turnId. These tests run the REAL edges (node:sqlite + artifacts + the tap)
+// against a fake of the app's store.
 //
 // Laws:
 //   T1 ONE UNIT   — a steer adds files and the final answer to the SAME record.
@@ -14,6 +14,11 @@
 //                   to the turn; a delegation-only turn is listed by its
 //                   agent's files.
 //   T7 ALL TASKS  — the list spans sessions, each row labeled with its task.
+//   T8 CONTINUE   — an undecided boundary continues: a new prompt's files and
+//                   answer join the open turn, and its row asks "same or new?".
+//   T9 CUT        — a "new" answer, or the fixed button, cuts the new start out.
+//   T10 RUNNING   — the running turn is the live row, never a folded member:
+//                   the previous turn stays listed while the new prompt runs.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -25,9 +30,15 @@ const STATE = fs.mkdtempSync(path.join(os.tmpdir(), "da-state-steers-"));
 process.env.ZCODE_DIFF_ASK_STATE = STATE;
 process.env.ZCODE_SESSION_ID = "";
 process.env.ZCODE_DIFF_ASK_APP_DB = path.join(STATE, "no-app-db.sqlite"); // until a test installs a store
+// Default-continuation is ON for every fake turn (the epoch predates them);
+// the pure laws own the legacy pre-epoch path.
+fs.writeFileSync(
+  path.join(STATE, "turn-decisions.json"),
+  JSON.stringify({ v: 2, joinFromMs: 0, decisions: [], cuts: [] }),
+);
 
 const server = await import("../diff-ask/server/server.mjs");
-const { processInbox, listTurns, buildTurnDiff, deleteTurn, clearTurns, mergeTurns } = server;
+const { processInbox, listTurns, buildTurnDiff, deleteTurn, clearTurns, mergeTurns, startNewTurn } = server;
 const { appTurnRecords } = await import("../diff-ask/server/app-store.mjs");
 
 const INBOX = path.join(STATE, "turn-events.jsonl");
@@ -221,29 +232,143 @@ test("deleteTurn removes the whole steered turn, not a segment", async () => {
   assert.equal(after.turns.some((t) => String(t.prompt).includes("to keep")), false, "the whole turn is gone");
 });
 
-test("the Stop answer 'same' folds the NEXT turn's work into the stopped one", async () => {
+// The panel's answers carry the task's session in the real app; direct calls
+// in tests need the same sticky sid for the live-turn exclusion to match.
+async function answerAs(sid, turn, same) {
+  process.env.ZCODE_SESSION_ID = sid;
+  try {
+    return await mergeTurns({ turn, same });
+  } finally {
+    process.env.ZCODE_SESSION_ID = "";
+  }
+}
+
+test("a new prompt continues the open turn by default; 'same' silences, the next start asks again", async () => {
   await clearTurns();
-  const { store, T, sid, dir } = scene("stop task");
-  const a = store.prompt(sid, T, "long job", { turnId: "turn_SA" });
-  store.checkpoint(sid, T + 1000, "Write", [written(path.join(dir, "a.ts"), "1\n")], { messageId: a, turnId: "turn_SA" });
-  store.cancelled(sid, T + 2000, a, { turnId: "turn_SA" });
-  const b = store.prompt(sid, T + 10_000, "continue", { turnId: "turn_SB" });
-  store.checkpoint(sid, T + 11_000, "Write", [written(path.join(dir, "b.ts"), "2\n")], { messageId: b, turnId: "turn_SB" });
-  store.answer(sid, T + 12_000, b, "all done", { turnId: "turn_SB" });
+  const { store, T, sid, dir } = scene("continue task");
+  const a = store.prompt(sid, T, "first", { turnId: "turn_CA" });
+  store.checkpoint(sid, T + 1000, "Write", [written(path.join(dir, "a.ts"), "1\n")], { messageId: a, turnId: "turn_CA" });
+  store.answer(sid, T + 2000, a, "A done", { turnId: "turn_CA" });
+  const b = store.prompt(sid, T + 10_000, "continue", { turnId: "turn_CB" });
+  store.checkpoint(sid, T + 11_000, "Write", [written(path.join(dir, "b.ts"), "2\n")], { messageId: b, turnId: "turn_CB" });
+  store.answer(sid, T + 12_000, b, "B done", { turnId: "turn_CB" });
+
+  const list = await listTurns({ sid });
+  assert.equal(list.turns.length, 1, "the two prompts are one turn");
+  const open = list.turns[0];
+  assert.equal(open.id, "turn_CA", "the row keeps the first prompt");
+  assert.equal(open.reply, "B done", "the continuation's answer is the turn's final one");
+  assert.equal(open.fileCount, 2, "both prompts' files belong to the turn");
+  assert.equal(open.needsTurnDecision, true, "the new start asks 'same or new?'");
+  const d = await buildTurnDiff("turn_CA", { sid });
+  assert.deepEqual(d.files.map((f) => base(f.path)).sort(), ["a.ts", "b.ts"]);
+  const viaMember = await buildTurnDiff("turn_CB", { sid });
+  assert.equal(viaMember.turn.id, "turn_CA", "a folded member's turnId resolves to its chain");
+
+  assert.equal((await answerAs(sid, "turn_CA", true)).ok, true);
+  const answered = await listTurns({ sid });
+  assert.equal(answered.turns.length, 1);
+  assert.equal(answered.turns[0].needsTurnDecision, false, "answered: no more question");
+
+  const c = store.prompt(sid, T + 20_000, "third", { turnId: "turn_CC" });
+  store.checkpoint(sid, T + 21_000, "Write", [written(path.join(dir, "c.ts"), "3\n")], { messageId: c, turnId: "turn_CC" });
+  store.answer(sid, T + 22_000, c, "C done", { turnId: "turn_CC" });
+  store.close();
+
+  const again = await listTurns({ sid });
+  assert.equal(again.turns.length, 1, "the chain keeps growing");
+  assert.equal(again.turns[0].fileCount, 3);
+  assert.equal(again.turns[0].needsTurnDecision, true, "the next new prompt asks again");
+});
+
+test("a 'new' answer cuts the newest new start out of the open turn", async () => {
+  await clearTurns();
+  const { store, T, sid, dir } = scene("split task");
+  const a = store.prompt(sid, T, "A", { turnId: "turn_NA" });
+  store.checkpoint(sid, T + 1000, "Write", [written(path.join(dir, "a.ts"), "1\n")], { messageId: a, turnId: "turn_NA" });
+  store.answer(sid, T + 2000, a, "A done", { turnId: "turn_NA" });
+  const b = store.prompt(sid, T + 10_000, "B", { turnId: "turn_NB" });
+  store.checkpoint(sid, T + 11_000, "Write", [written(path.join(dir, "b.ts"), "2\n")], { messageId: b, turnId: "turn_NB" });
+  store.answer(sid, T + 12_000, b, "B done", { turnId: "turn_NB" });
+  const c = store.prompt(sid, T + 20_000, "C", { turnId: "turn_NC" });
+  store.checkpoint(sid, T + 21_000, "Write", [written(path.join(dir, "c.ts"), "3\n")], { messageId: c, turnId: "turn_NC" });
+  store.answer(sid, T + 22_000, c, "C done", { turnId: "turn_NC" });
   store.close();
 
   const list = await listTurns({ sid });
-  const stopped = list.turns.find((t) => t.id === "turn_SA");
-  assert.equal(stopped.needsStopDecision, true, "the panel asks on the stopped row");
-  assert.equal(stopped.reply, "", "a cancelled turn has no final answer of its own");
-  const res = await mergeTurns({ turn: "turn_SA", same: true });
+  assert.equal(list.turns.length, 1);
+  assert.equal(list.turns[0].fileCount, 3);
+
+  const res = await answerAs(sid, "turn_NA", false);
   assert.equal(res.ok, true);
+  assert.equal(res.boundary, "turn_NB", "the question is about the newest boundary B|C");
+
   const after = await listTurns({ sid });
-  assert.equal(after.turns.some((t) => t.id === "turn_SB"), false, "the continuation is not a row of its own");
-  const merged = after.turns.find((t) => t.id === "turn_SA");
-  assert.equal(merged.reply, "all done");
-  assert.equal(merged.fileCount, 2, "both files belong to the merged turn");
-  assert.equal(merged.needsStopDecision, false, "answered: no more question");
-  const d = await buildTurnDiff("turn_SA", { sid });
-  assert.deepEqual(d.files.map((f) => base(f.path)).sort(), ["a.ts", "b.ts"]);
+  assert.equal(after.turns.length, 2, "C is cut out");
+  const ab = after.turns.find((t) => t.id === "turn_NA");
+  const cRow = after.turns.find((t) => t.id === "turn_NC");
+  assert.equal(ab.fileCount, 2, "A and B stay one turn");
+  assert.equal(ab.reply, "B done");
+  assert.equal(cRow.fileCount, 1, "C's work stands alone");
+  assert.equal(cRow.reply, "C done");
+  assert.equal(cRow.needsTurnDecision, false, "C has no new start yet");
+});
+
+test("the fixed 'New turn' button cuts at the press instant", async () => {
+  await clearTurns();
+  const { store, T, sid, dir } = scene("button task");
+  const a = store.prompt(sid, T, "before", { turnId: "turn_BA" });
+  store.checkpoint(sid, T + 1000, "Write", [written(path.join(dir, "a.ts"), "1\n")], { messageId: a, turnId: "turn_BA" });
+  store.answer(sid, T + 2000, a, "A done", { turnId: "turn_BA" });
+  const b = store.prompt(sid, T + 10_000, "after", { turnId: "turn_BB" });
+  store.checkpoint(sid, T + 11_000, "Write", [written(path.join(dir, "b.ts"), "2\n")], { messageId: b, turnId: "turn_BB" });
+  store.answer(sid, T + 12_000, b, "B done", { turnId: "turn_BB" });
+  store.close();
+
+  const res = await startNewTurn({ sid, atMs: T + 5_000 }); // between A and B
+  assert.equal(res.ok, true);
+  const list = await listTurns({ sid });
+  assert.deepEqual(list.turns.map((t) => t.id), ["turn_BB", "turn_BA"]);
+  assert.equal(list.turns.find((t) => t.id === "turn_BA").fileCount, 1);
+  assert.equal(list.turns.find((t) => t.id === "turn_BB").fileCount, 1);
+  assert.equal(list.turns.some((t) => t.needsTurnDecision), false, "the cut closes the question");
+
+  const d = await buildTurnDiff("turn_BA", { sid });
+  assert.deepEqual(d.files.map((f) => base(f.path)), ["a.ts"], "the previous turn keeps only its own work");
+});
+
+test("the running turn is the live row; the open turn under it stays listed and asks", async () => {
+  await clearTurns();
+  const { store, T, sid, dir } = scene("live boundary");
+  const a = store.prompt(sid, T, "done work", { turnId: "turn_LA" });
+  store.checkpoint(sid, T + 1000, "Write", [written(path.join(dir, "a.ts"), "1\n")], { messageId: a, turnId: "turn_LA" });
+  store.answer(sid, T + 2000, a, "A done", { turnId: "turn_LA" });
+  const b = store.prompt(sid, T + 10_000, "new prompt", { turnId: "turn_LB" });
+  store.checkpoint(sid, T + 15_000, "Write", [written(path.join(dir, "b.ts"), "2\n")], { messageId: b, turnId: "turn_LB" });
+  sendEvent({ type: "prompt", sid, cwd: dir, prompt: "new prompt", at: iso(T + 10_000) });
+  await processInbox();
+
+  const list = await listTurns({ sid });
+  assert.equal(list.turns[0].isLive, true, "the running prompt is the live row");
+  const open = list.turns.find((t) => t.id === "turn_LA");
+  assert.ok(open, "the previous turn stays listed while the new prompt runs");
+  assert.equal(open.fileCount, 1, "the running turn's file is not folded into it");
+  assert.equal(open.needsTurnDecision, true, "the live prompt asks 'same or new?'");
+
+  // Finish the live turn: it joins the open turn by default.
+  store.answer(sid, T + 20_000, b, "B done", { turnId: "turn_LB" });
+  sendEvent({ type: "stop", sid, cwd: dir, reply: "B done", at: iso(T + 20_000) });
+  await processInbox();
+  store.close();
+
+  const joined = await listTurns({ sid });
+  assert.equal(joined.turns.length, 1, "one open turn after the prompt lands");
+  assert.equal(joined.turns[0].id, "turn_LA");
+  assert.equal(joined.turns[0].fileCount, 2, "the new prompt's file joins the turn");
+  assert.equal(joined.turns[0].reply, "B done");
+  assert.equal(joined.turns[0].needsTurnDecision, true, "the boundary still waits for the answer");
+
+  assert.equal((await answerAs(sid, "turn_LA", true)).ok, true);
+  const answered = await listTurns({ sid });
+  assert.equal(answered.turns[0].needsTurnDecision, false);
 });

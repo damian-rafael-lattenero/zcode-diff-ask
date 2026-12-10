@@ -762,6 +762,13 @@ button.danger:hover { border-color: var(--err); color: var(--err); }
   border-color: var(--accent);
   font-weight: 600;
 }
+/* The fixed turn boundary (0.25.0): right-aligned, present in every view. */
+.modebar .new-turn {
+  margin-left: auto;
+  color: var(--text);
+  border-color: var(--accent);
+  font-weight: 600;
+}
 .header .meta .tot-m { color: var(--chip-mod); font-weight: 700; }
 .header .meta b { color: var(--text); }
 .snap-btn { flex: none; }
@@ -1016,9 +1023,9 @@ button.filt.on::after {
 }
 .turn-live:empty { display: none; }
 .turn-row button { flex: none; padding: 2px 7px; font-size: 12px; }
-/* The Stop question sits UNDER its row: the answer decides whether the next
-   prompt joins this turn or starts a new one (0.24.0). */
-.turn-stop-ask {
+/* The turn question sits UNDER its row: the answer decides whether the new
+   prompt joins this turn or stands as a new one (0.25.0). */
+.turn-ask {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -1027,8 +1034,8 @@ button.filt.on::after {
   font-size: 12px;
   color: var(--muted);
 }
-.turn-stop-ask span { flex: 1; min-width: 0; }
-.turn-stop-ask button { flex: none; padding: 2px 8px; font-size: 12px; }
+.turn-ask span { flex: 1; min-width: 0; }
+.turn-ask button { flex: none; padding: 2px 8px; font-size: 12px; }
 .turn-day {
   margin: 12px 0 2px;
   padding: 2px 10px;

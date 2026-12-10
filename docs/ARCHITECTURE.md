@@ -145,20 +145,27 @@ power is `git` + `fs.watch`.
   it) and a background-task session are as visible as the current task's. The
   calling sid still decides which open lane is the live row and `latest`'s
   fallback; it never filters the list.
-  **A stopped turn asks "same turn or new?"** The fork persists the user's
-  Stop as the turn's last assistant message with `error.data.turnResult:
-  "cancelled"`. The list row carries `cancelled` and, for a session's newest
-  stopped turn with no answer yet, `needsStopDecision`; the panel renders the
-  question under the row with two buttons. The answer is a DECISION persisted
-  in `turn-decisions.json` (keyed by the app turnId) and applied by the pure
-  `turn-continuations.mjs` fold to the MERGED list: "same" folds the session's
-  next turn into the answered one (span, reply, cancelled marker; the next row
-  disappears), "new" only silences the question. A decision that arrives
-  before the next prompt exists links it on the first read that sees it — no
-  pending state, the fold is deterministic from the store plus the decisions.
-  The tap record keeps its own id/prompt/reply but adopts the app's
-  `cancelled`, `taskTitle` and `appTurnId`; the app turnId is what the fold
-  links, so both representations answer identically.
+  **The owner owns the boundary (0.25.0).** A Diff Ask turn is a CHAIN of
+  atomic app turns, not one turnId. From `joinFromMs` (the first run of this
+  version, persisted in `turn-decisions.json`), an unanswered boundary
+  CONTINUES: the next prompt's record joins the open turn (span, files, final
+  answer) and the turn ends only when the owner says so. The row asks "same
+  turn or new?" at every new start: the question targets the newest boundary —
+  after the chain's last member while the prompt is live, the last internal
+  boundary once the successor landed — and is answered by `merge_turns`, a
+  DECISION keyed by the predecessor's app turnId. A fixed **＋ New turn**
+  button (`start_new_turn`) records a CUT at the press instant instead: every
+  turn that already started stays in the previous chain (a running turn's
+  record is atomic and stays whole), the next prompt opens a new one. Decisions
+  and cuts are compared by `atMs` — the later action wins the boundary — and
+  the pure `turn-continuations.mjs` fold applies both to the MERGED list. The
+  epoch is what keeps the upgrade honest: boundaries whose next turn predates
+  it stay split, so old history is never rewritten. A running turn of the
+  panel's own session is the LIVE row, excluded BEFORE the fold (folding it
+  first made the old post-fold filter drop the whole chain). The tap record
+  keeps its own id/prompt/reply but adopts the app's `cancelled`, `taskTitle`
+  and `appTurnId`; the app turnId is what the fold links, so both
+  representations answer identically.
 - `log://commits`, `diff://commit/<hash>` — commit browser (pages of 10 +
   search by hash/title).
 - `diff://turn/<id>?light=1`, `diff://file/<id>?path=<key>` (0.11.0) — the
