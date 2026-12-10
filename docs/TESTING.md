@@ -102,6 +102,18 @@ the fact that it repeats the Δ above. The same run repairs section X, stale
 since 0.25.0: a new prompt now CONTINUES the open turn unless the owner cuts,
 so the no-writes turn presses **New turn** first and is stamped after the cut.
 
+0.26.2 pins the composer's visibility in e2e section Q5. The file card clips
+its own overflow, so a box hung under the LAST rows of a file used to lose its
+textarea at the card's bottom edge. The test selects a line at the bottom of
+notes.md with a real click on its gutter, opens the box, and asserts the
+textarea's rect is FULLY inside the section, the element under its center IS
+the textarea (not the next file), a live write while typing moves neither tick
+nor rect, and after blur the re-hung draft is whole again while closing it
+releases the reserved room. The same run makes section X's no-writes stamp
+deterministic: the synthetic prompt must start AFTER the section's last
+checkpoint (`t0x+2500`) — on a fast machine it used to start earlier and that
+checkpoint landed INSIDE the empty turn's window, inventing its 1 file.
+
 ## Why this shape
 
 - **The pure logic does not know a browser exists.** All the revert algebra

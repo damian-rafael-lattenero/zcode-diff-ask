@@ -1776,6 +1776,101 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
   check(qAnchor && qAnchor.text && qAnchor.kept !== null,
     `Q4: the anchor resolved by text (kept line ${qAnchor?.kept})`);
   await shot("16bis-lector-anclado.png");
+//   // Q5 — THE BOX ITSELF (Damian 10/12): a question about a line at the BOTTOM
+//   // of a file. The file card clips its own overflow (rounded corners + the
+//   // frozen head) and .file-body is the box's containing block, so the box was
+//   // cut at the card's bottom edge: the head showed, the textarea did not. The
+//   // body now RESERVES the room the box needs, and a live change neither fills
+//   // nor moves what is being typed.
+  await panelStable();
+  await expandFile(NOTES);
+  const q5Loc = await evalJs(`__E2E.locate(${JSON.stringify(NOTES)}, "Foxtrot appends fresh closing")`);
+  check(q5Loc && q5Loc.line, "Q5: I locate the LAST row of notes.md (foxtrot)", q5Loc?.error ?? "");
+  if (!q5Loc?.line) throw new Error("Q5: the last row of notes.md is not locatable");
+  await click(q5Loc.gutterX, q5Loc.y); // the number = the checkbox → line selection
+  const q5Plus = await until(async () => await evalJs(`(() => {
+    const b = document.querySelector(".sel-pop button");
+    if (!b) return null;
+    const r = b.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`), 4000);
+  check(!!q5Plus, "Q5: the selection popup offers ＋");
+  await click(q5Plus.x, q5Plus.y);
+  check(!!(await waitForExpr(`!!document.querySelector(".composer.anchored textarea")`, 4000)),
+    "Q5: the line composer opens inside the file body");
+  const q5m = await evalJs(`(() => {
+    const card = document.querySelector(".composer.anchored");
+    const ta = card?.querySelector("textarea");
+    if (!card || !ta) return { error: "no anchored composer" };
+    window.__q5Card = card;
+    const c = card.getBoundingClientRect();
+    const t = ta.getBoundingClientRect();
+    const sec = card.closest("section.file").getBoundingClientRect();
+    const space = card.parentElement.querySelector(":scope > .composer-space");
+    const at = document.elementFromPoint((t.left + t.right) / 2, (t.top + t.bottom) / 2);
+    return {
+      inBody: card.parentElement.classList.contains("file-body"),
+      sectionBottom: sec.bottom, cardBottom: c.bottom, taTop: t.top, taBottom: t.bottom,
+      space: space ? parseFloat(space.style.height) : 0,
+      whole: t.top >= sec.top - 0.5 && t.bottom <= sec.bottom + 0.5,
+      visible: at === ta || at?.closest?.(".composer") === card,
+      focused: document.activeElement === ta,
+    };
+  })()`);
+  check(q5m.inBody, "Q5: the box hangs inside .file-body");
+  check(q5m.space > 0 && q5m.whole,
+    `Q5: the FULL textarea is inside the file card (ta ${q5m.taTop?.toFixed(1)}-${q5m.taBottom?.toFixed(1)}, card bottom ${q5m.sectionBottom?.toFixed(1)}, reserved ${q5m.space}px)`);
+  check(q5m.visible, "Q5: the textarea is what sits under its own center (not clipped, not covered)");
+  check(q5m.focused, "Q5: the box holds the keyboard");
+  await cdp("Input.insertText", { text: "a question about the last line" });
+  await waitForExpr(`document.querySelector(".composer.anchored textarea")?.value === "a question about the last line"`, 3000);
+  const q5Before = await evalJs(`(() => {
+    const card = document.querySelector(".composer");
+    const r = card.getBoundingClientRect();
+    return { left: r.left, top: r.top, tick: __DA.renderTick, calls: __DA.refreshCalls };
+  })()`);
+  fs.appendFileSync(path.join(REPO, NOTES), "\n# nota mientras el panel vive\n");
+  check(await until(async () => (await evalJs("__DA.refreshCalls")) > q5Before.calls, 8000),
+    "Q5: the live change reaches the panel");
+  const q5Still = await evalJs(`(() => {
+    const card = document.querySelector(".composer");
+    const r = card?.getBoundingClientRect();
+    return { alive: !!card, text: card?.querySelector("textarea")?.value ?? null,
+      left: r?.left, top: r?.top, tick: __DA.renderTick };
+  })()`);
+  check(q5Still.alive && q5Still.text === "a question about the last line",
+    "Q5: what was typed survives the live change");
+  check(q5Still.tick === q5Before.tick, `Q5: no render while the box holds the keyboard (tick ${q5Before.tick} → ${q5Still.tick})`);
+  check(Math.abs(q5Still.left - q5Before.left) <= 1 && Math.abs(q5Still.top - q5Before.top) <= 1,
+    `Q5: the box did not move (${q5Before.left.toFixed(1)},${q5Before.top.toFixed(1)} → ${q5Still.left?.toFixed(1)},${q5Still.top?.toFixed(1)})`);
+  await evalJs(`document.querySelector(".composer textarea")?.blur()`);
+  check(await until(async () => (await evalJs("__DA.renderTick")) > q5Still.tick, 8000),
+    "Q5: the deferred render applies on blur");
+  const q5After = await evalJs(`(() => {
+    const card = document.querySelector(".composer");
+    const ta = card?.querySelector("textarea");
+    if (!card || !ta) return { alive: false };
+    const t = ta.getBoundingClientRect();
+    const sec = card.closest("section.file").getBoundingClientRect();
+    const space = card.parentElement.querySelector(":scope > .composer-space");
+    const at = document.elementFromPoint((t.left + t.right) / 2, (t.top + t.bottom) / 2);
+    return { alive: true, same: card === window.__q5Card, text: ta.value,
+      whole: t.bottom <= sec.bottom + 0.5,
+      visible: at === ta || at?.closest?.(".composer") === card,
+      inBody: card.parentElement.classList.contains("file-body"),
+      space: space ? parseFloat(space.style.height) : 0 };
+  })()`);
+  check(q5After.alive && q5After.same && q5After.text === "a question about the last line",
+    "Q5: the draft survives the rebuild (same node, same text)");
+  check(q5After.inBody && q5After.whole && q5After.visible,
+    `Q5: re-hung in the new body and still whole (reserved ${q5After.space}px)`);
+  await evalJs(`document.querySelector(".composer .close")?.click()`);
+  const q5Closed = await evalJs(`(() => {
+    const e = [...__DA.rendered.values()].find((x) => x.path === ${JSON.stringify(NOTES)});
+    return { space: e.section.querySelectorAll(".composer-space").length };
+  })()`);
+  check(q5Closed.space === 0, "Q5: closing the draft releases the reserved room");
+  await evalJs(`__DA.boxSel.clear()`);
 //   // cleanup: close any composer and return the fixture to its standard state
   await evalJs(`document.querySelector(".composer .close")?.click()`);
   await evalJs(`__DA.fragSel.delete(${JSON.stringify(PARSER_PY)})`);
@@ -2631,8 +2726,11 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
     await evalJs(`fetch("/mcp", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ tool: "start_new_turn", args: {}, meta: { "com.zcode/request-context": { session_id: ${JSON.stringify(xSid)} } } }) }).then((r) => r.json())`);
     const x2 = `X-sin-escrituras-${Date.now().toString(36)}`;
     // The cut above is "now": stamp this turn AFTER it, so the boundary is a
-    // cut before the prompt (not a late cut over a turn already running).
-    const t0x2 = Date.now() + 1000;
+    // cut before the prompt (not a late cut over a turn already running). It
+    // must also start AFTER the last synthetic checkpoint of this section
+    // (t0x+2500): a wall clock that is still earlier makes that checkpoint
+    // land INSIDE this empty turn's window and the row invents its 1 file.
+    const t0x2 = Math.max(Date.now(), t0x + 6000) + 1000;
     sendTurnEvent({ type: "prompt", sid: xSid, cwd: REPO, prompt: x2, at: new Date(t0x2).toISOString() });
     sendTurnEvent({ type: "stop", sid: xSid, cwd: REPO, reply: "nada", at: new Date(t0x2 + 1000).toISOString() });
     const p2 = await until(async () => evalJs(`(() => {

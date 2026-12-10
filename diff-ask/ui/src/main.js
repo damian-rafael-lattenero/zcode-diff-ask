@@ -1436,6 +1436,39 @@ const READ_ANCHOR_TEXT = 160;
 const rowSide = (row) => (row.dataset.lineType === "change-deletion" ? "deletions" : "additions");
 const anchorTextOf = (row) => rowNewText(row).trim().slice(0, READ_ANCHOR_TEXT);
 
+// The file card clips its own overflow (rounded corners + the frozen head),
+// and .file-body is the composer's containing block — so a draft hung under
+// the LAST rows of a file was cut by the card's bottom edge: the head showed,
+// the textarea did not (Damian, 10/12). The body RESERVES the room the open
+// box needs with one in-flow spacer, so the file's bottom always falls below
+// the full card; a card that GROWS (the textarea's resize handle) is measured
+// again by composerRoomObserver. Closing the draft removes the room.
+const COMPOSER_ROOM_GAP = 8;
+function reserveComposerRoom(entry, card) {
+  const body = entry?.body;
+  if (!body) return;
+  body.querySelectorAll(":scope > .composer-space").forEach((n) => n.remove());
+  const height = card.offsetHeight; // 0 while display:none (collapsed host)
+  if (!height) return;
+  const top = parseFloat(card.style.top) || 0;
+  const extra = Math.ceil(top + height + COMPOSER_ROOM_GAP - body.getBoundingClientRect().height);
+  if (extra <= 0) return;
+  const space = document.createElement("div");
+  space.className = "composer-space";
+  space.setAttribute("aria-hidden", "true");
+  space.style.height = `${extra}px`;
+  body.appendChild(space);
+}
+const composerRoomObserver = new ResizeObserver((entries) => {
+  for (const e of entries) {
+    const card = e.target;
+    if (!card.isConnected || !card.classList.contains("anchored")) continue;
+    const entry = [...rendered.values()].find((en) => en.body === card.parentElement);
+    if (entry) reserveComposerRoom(entry, card);
+  }
+});
+
+
 // The composer appears RIGHT BELOW the selected line (context in
 // view), not at the bottom of the file. Hidden row → the body's top.
 // The row rides the card's dataset: a rebuilt file body re-hangs the draft
@@ -1458,20 +1491,27 @@ function positionComposerAtRow(entry, card, row, { scroll = true } = {}) {
     ? row.getBoundingClientRect().bottom - bodyRect.top + 6
     : 4; // no row (file ＋): glued to the top of the body, under the head
   card.style.top = `${top}px`;
+  composerRoomObserver.observe(card);
+  reserveComposerRoom(entry, card); // the file's bottom always falls below the box
   if (scroll) card.scrollIntoView({ block: "nearest" });
 }
 
 // A rebuilt body (or one that just hydrated its rows) re-finds each open
-// anchored draft's line. A card under the user's fingers stays where it is.
+// anchored draft's line. A card under the user's fingers stays where it is;
+// either way the body keeps the room that shows it whole.
 function reanchorComposers(entry) {
   for (const card of entry.section.querySelectorAll(".composer.anchored")) {
-    if (!card.dataset.anchorLine || card.contains(document.activeElement)) continue;
-    const row = rowForAnchor(entry, {
-      line: Number(card.dataset.anchorLine),
-      side: card.dataset.anchorSide ?? "additions",
-      text: card.dataset.anchorText ?? "",
-    });
+    const focused = card.contains(document.activeElement);
+    const row =
+      focused || !card.dataset.anchorLine
+        ? null
+        : rowForAnchor(entry, {
+            line: Number(card.dataset.anchorLine),
+            side: card.dataset.anchorSide ?? "additions",
+            text: card.dataset.anchorText ?? "",
+          });
     if (row) positionComposerAtRow(entry, card, row, { scroll: false });
+    else reserveComposerRoom(entry, card);
   }
 }
 
@@ -1541,7 +1581,11 @@ function openComposer(entry, path, range, opts = {}) {
 }
 
 function closeComposer(entry) {
-  entry.section.querySelectorAll(".composer").forEach((n) => n.remove());
+  for (const n of entry.section.querySelectorAll(".composer")) {
+    composerRoomObserver.unobserve(n);
+    n.remove();
+  }
+  entry.section.querySelectorAll(".composer-space").forEach((n) => n.remove());
 }
 
 // A composer holds the user's keystrokes: the reactive refresh stands down
@@ -1557,7 +1601,12 @@ function replayComposerRefresh() {
   refresh();
 }
 function removeComposer(card) {
+  const home = card.parentElement;
+  composerRoomObserver.unobserve(card);
   card.remove();
+  // The card's reserved room goes with it (a surviving anchored card keeps its own).
+  if (home && !home.querySelector(":scope > .composer.anchored"))
+    home.querySelectorAll(":scope > .composer-space").forEach((n) => n.remove());
   replayComposerRefresh();
 }
 // Focus can travel INSIDE a card (textarea → "hasta" → buttons): only a real
@@ -3638,6 +3687,7 @@ function paintBodySkeleton(entry) {
   box.className = "sk-body";
   for (let i = 0; i < 6; i++) box.appendChild(skLine(i % 3 === 0 ? "w40" : i % 3 === 1 ? "w85" : "w70"));
   entry.body.appendChild(box);
+  reanchorComposers(entry); // a kept draft re-reserves its room against the skeleton
 }
 
 function paintBodyError(entry, err) {
@@ -3657,6 +3707,7 @@ function paintBodyError(entry, err) {
   box.appendChild(document.createElement("br"));
   box.appendChild(retry);
   entry.body.appendChild(box);
+  reanchorComposers(entry); // an open draft keeps its room over the error note
 }
 
 function mergeFileContent(entry, c) {
@@ -4236,6 +4287,7 @@ function hydrateFileDiff(entry) {
     info.textContent =
       f.status === "R" ? "Rename with no content changes." : "No patch (large file or no text changes).";
     entry.body.appendChild(info);
+    reanchorComposers(entry); // an open draft keeps its room on the short body
     return;
   }
 
@@ -4247,6 +4299,7 @@ function hydrateFileDiff(entry) {
     info.className = "plain-note";
     info.textContent = "This file's patch could not be parsed.";
     entry.body.appendChild(info);
+    reanchorComposers(entry);
     return;
   }
   fd.render({ fileContainer: container, fileDiff: meta });

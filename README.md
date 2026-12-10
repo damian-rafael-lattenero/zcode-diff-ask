@@ -46,7 +46,7 @@ In-depth docs:
   timings, how the e2e rig with a real mouse works, and the pits we kept
   learning from.
 
-## What's in it (state 0.26.1)
+## What's in it (state 0.26.2)
 
 | Feature | Where |
 |---|---|
@@ -78,6 +78,7 @@ In-depth docs:
 | **A turn ends when you say so** (0.25.0): a Diff Ask turn is a CHAIN of ZCode turns — the next prompt CONTINUES the open turn by default (its files, span and final answer join the row), and every new start asks "same turn or new?" in the row. A fixed **＋ New turn** button cuts at the press instant: everything already started stays in the previous turn (a running turn is atomic and stays whole there), the next prompt opens a new one. The Stop question is now one case of the same boundary; a persisted epoch keeps pre-upgrade history split, and a decision and a cut resolve by "the later one wins" (pure laws K1–K7) | `turn-continuations.mjs` (pure fold) + `turnState`/`pendingBoundary` (server) + `start_new_turn`/`merge_turns` (tools) + the modebar button + the row's buttons |
 | **The Δ reads as a Δ, not as a second file** (0.26.0): a file that changed after its review shows ONLY the changed hunks — no inner filename header, no "N unmodified lines" banners — under a header that names the block and its exact size (+N −M). The main diff below is labelled **Full diff · All changes vs HEAD · includes the Δ above**, so "what changed since last time" comes first and the whole picture second | `hydrateSinceReview` + `fullDiffHint` (panel) + `panel.css` |
 | **The turn question is visible from every view** (0.26.1): the "same turn or a new one?" question lived only inside the turns LIST, while the Turns tab opens on a turn diff — a new prompt asked in the data and showed nothing on screen. A persistent banner above the panel now renders `turn://status` (the pending question, with Same/New buttons, or a manual cut waiting for its first prompt) in EVERY view; the list's per-row buttons are gone. The fixed New turn button shows "New turn started at HH:MM — the next prompt begins here" until that prompt lands | `turn://status` + `turnStatus` (server) + `#turnbar`/`refreshTurnStatus` (panel) |
+| **The question box is always whole** (0.26.2): a question about a line near the BOTTOM of a file showed the box's head but not its textarea — the file card clips its own overflow (rounded corners + the frozen head) and `.file-body` is the box's containing block, so the card's bottom edge cut it. The body now reserves the room the open box needs with one in-flow spacer (re-measured when the textarea is resized), releases it on close, and a live change while typing still triggers no render — after blur the draft re-hangs whole | `reserveComposerRoom` + `composerRoomObserver` (panel) |
 | **Δ never silently missing** (0.23.4): the baseline cap was 200k chars while a turn's checkpoint text has no reader cap (the working view's reader stops at 300k), so a reviewed big file kept its mark but no baseline — the box cleared on the next change and the delta could never appear. The cap is now 1M chars (0.23.5; the 256 MB store budget is the real bound), a mark found without a baseline (a pre-0.22.0 mark, too) is backfilled from the text it names on the next payload, a kept file section re-runs `hydrateSinceReview` so a delta that could not mount retries, and the delta's diff carries the main diff's tokenizer cap so a big pair never stalls | `MAX_SNAPSHOT_CHARS` (review-store) + backfill in `annotateReviewedFiles`/`annotateReviewedTurnEntries` + `emitFileSection`/`hydrateSinceReview` (panel) |
 | **Typing and reading stay put** (0.23.6): a live write could re-hang the composer at the section's end (losing its body coordinates) and shift the line being read. While a composer holds the keyboard the reactive render stands down; on blur the deferred render re-anchors each draft by its row TEXT inside its own `.file-body`; and `renderAll` keeps the first visible row at the same screen offset across insertions/deletions above it | `composerFocused`/`replayComposerRefresh` + `rowForAnchor` + `captureReadAnchor` (panel) |
 | Revert per line (right rail), per selection, per file | `revertLines` (lib) |
@@ -137,12 +138,12 @@ Key decisions (summary; the detail with the why in
 
 | Level | What | Count | Time |
 |---|---|---|---|
-| Unit | pure lib.js + MCP server (with real git repos in tmp) | 280 | **~16 s** |
+| Unit | pure lib.js + MCP server (with real git repos in tmp) | 281 | **~18 s** |
 | Integration | lib → `write_file` → `git diff` closes the circuit in a real tmp repo | (inside unit) | — |
-| E2E | real Chromium + CDP, **real mouse and keyboard**, real dist panel + real server, every revert verified with git | 300+ checks | **~2 min** (the mega-commit section adds the render of 600 sections) |
+| E2E | real Chromium + CDP, **real mouse and keyboard**, real dist panel + real server, every revert verified with git | 320+ checks | **~2 min** (the mega-commit section adds the render of 600 sections) |
 
 ```bash
-npm test          # 280 unit + integration (~16 s)
+npm test          # 281 unit + integration (~18 s)
 npm run test:e2e  # full rig with a real mouse (~2 min)
 ```
 
