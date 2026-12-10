@@ -1030,6 +1030,11 @@ async function drainInbox() {
     if (finalized) await finalizeWindow(finalized, { interrupted: false });
   }
   if (openedAny && openTurns.size) ensureTapWatcher();
+  // A new prompt changes what the panel must show — the open turn's chain
+  // (the prompt continues it by default) and the "same or new?" question.
+  // Waiting for the first checkpoint would leave both invisible until the
+  // model happens to write (0.27.1).
+  if (openedAny) for (const uri of subs) sendNotification("notifications/resources/updated", { uri });
 }
 
 // Restart-race heal (0.10.8): windows still open at EOF re-open as lanes.
@@ -1715,8 +1720,15 @@ async function sidTurnsAsync(scopeSid) {
 // member. Excluding it BEFORE the fold is what keeps the previous work on the
 // list while the new prompt runs: folding it first made the post-fold filter
 // drop the whole chain (the running member spoiled the chain's stop).
+// A record that STARTS with the live prompt is the same turn's own app row
+// (the opener message, persisted around the hook's instant): it belongs to
+// the live lane too, or a prompt that wrote nothing yet would be BOTH the live
+// row and a zero-width member of the chain it is still asking about — and the
+// banner would report a finished boundary instead of a running one.
 function isRunningRecord(rec, live) {
   if (!live || String(rec.sid ?? "") !== String(live.sid ?? "")) return false;
+  const start = Date.parse(rec.startedAt ?? "") || 0;
+  if (start >= live.startMs - 1000) return true;
   return (Date.parse(rec.stoppedAt ?? "") || 0) > live.startMs + 2000;
 }
 
@@ -1747,6 +1759,24 @@ async function sessionTurnsAsync(scopeSid) {
   return foldTurnDecisions(ended)
     .filter((t) => !isDeletedTurn(t))
     .sort((a, b) => Date.parse(b.stoppedAt) - Date.parse(a.stoppedAt));
+}
+
+// The CHAIN of the OPEN turn (0.27.1). Denotation: `latest` is the open turn,
+// and the open turn is the running prompt PLUS every ended record the boundary
+// laws join it to — one chain, by the same K1–K7 laws the saved list obeys.
+// The pure fold runs here with the live prompt as its newest, zero-width
+// record, so the default (continue) keeps the work already on screen when the
+// owner writes the next prompt, and only a cut or an explicit "new" answer
+// starts the view at the new prompt. Without this, the live view was the
+// newest prompt's WINDOW alone: every file vanished until the prompt landed.
+async function liveChain(lane) {
+  const startedAt = new Date(lane.startMs).toISOString();
+  const stub = { id: "latest", sid: lane.sid, prompt: lane.prompt, startedAt, stoppedAt: startedAt };
+  if (!lane.sid) return stub;
+  const raw = mergeTurnSources(sidTurns(lane.sid), (await appTurnRecords({ sid: lane.sid })) ?? []);
+  const ended = raw.filter((r) => !isRunningRecord(r, lane)).filter((r) => !isDeletedTurn(r));
+  const chains = applyTurnDecisions([...ended, stub], turnState()).records;
+  return chains.find((c) => (c.memberIds ?? [c.id]).includes("latest")) ?? stub;
 }
 
 function turnFileCount(rec) {
@@ -2030,7 +2060,14 @@ async function buildTurnBundle(id, { workspace = activeWorkspace, resolveFocus =
   if (id === "latest" && lane) {
     isLive = true;
     const stopMs = Date.now();
-    const startedAt = new Date(lane.startMs).toISOString();
+    // The open turn is the CHAIN the running prompt belongs to (0.27.1): the
+    // next prompt continues it by default, so the live view keeps the work
+    // already on screen while the new prompt runs. Answering "new" (or the
+    // fixed button) cuts the prompt out, and only then does the view start
+    // at it.
+    const chain = await liveChain(lane);
+    const startedAt = chain.startedAt ?? new Date(lane.startMs).toISOString();
+    const startMs = Date.parse(startedAt) || lane.startMs;
     const stoppedAt = new Date(stopMs).toISOString();
     // The open turn grows while the agent works: the app persists a
     // checkpoint as each write lands, so the live view is what was written so far.
@@ -2042,14 +2079,14 @@ async function buildTurnBundle(id, { workspace = activeWorkspace, resolveFocus =
           ...(await collectTurnChanges({
             sid: lane.sid,
             cwd: lane.cwd,
-            startMs: lane.startMs,
+            startMs,
             stopMs,
-            // WINDOW SLICE (L5): only the writes inside THIS lane's window.
-            touched: sliceByWindow(tapTouched.entries(), lane.startMs - TURN_GUARD_MS),
-            gitRoots: sliceByWindow(tapGitRoots.entries(), lane.startMs - TURN_GUARD_MS).map(([root]) => root),
+            // WINDOW SLICE (L5): only the writes inside THIS chain's window.
+            touched: sliceByWindow(tapTouched.entries(), startMs - TURN_GUARD_MS),
+            gitRoots: sliceByWindow(tapGitRoots.entries(), startMs - TURN_GUARD_MS).map(([root]) => root),
           })),
         };
-    rec = { id: "latest", workspace: lane.cwd, prompt: lane.prompt, reply: "", startedAt, stoppedAt };
+    rec = { id: "latest", workspace: lane.cwd, prompt: chain.prompt || lane.prompt, startedAt, stoppedAt };
   } else {
     // This conversation's turns only (0.27.0): an id from another task does
     // not resolve here — it is not this conversation's turn, and the panel

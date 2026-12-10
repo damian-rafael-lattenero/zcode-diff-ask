@@ -114,6 +114,13 @@ deterministic: the synthetic prompt must start AFTER the section's last
 checkpoint (`t0x+2500`) — on a fast machine it used to start earlier and that
 checkpoint landed INSIDE the empty turn's window, inventing its 1 file.
 
+0.27.1 pins the live view in `tests/server-live-chain.test.mjs`: a new prompt
+keeps the open turn's files on screen (the view is the chain the prompt
+continues by default, under the turn's own opener), the banner asks about the
+running start, answering "new" or pressing the fixed button cuts the prompt
+into its own view, "same" keeps the union and silences the question, and a
+session's first prompt has no chain to continue.
+
 ## Why this shape
 
 - **The pure logic does not know a browser exists.** All the revert algebra

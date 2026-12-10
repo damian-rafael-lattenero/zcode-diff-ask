@@ -181,6 +181,20 @@ power is `git` + `fs.watch`.
   two buttons and the cut's "New turn started at HH:MM — the next prompt
   begins here" are visible from every view; the turns list's per-row
   question is gone.
+  **The live view is the open chain (0.27.1).** `latest` denotes the open
+  turn, and the open turn is the running prompt PLUS every ended record the
+  boundary laws join it to: `liveChain` folds the session's records with the
+  live prompt as its newest, zero-width member — the same pure core, the same
+  K1–K7 laws — and the view's window, opener and label come from that chain's
+  root. Before this, the live branch used the lane's own window: writing the
+  next prompt made every file the turn had written disappear from the screen
+  until the prompt landed and folded back (the reported bug). Answering "new"
+  or pressing the button cuts the prompt out, and the chain is the prompt
+  alone — only an explicit boundary starts the view at the new prompt. The
+  inbox also notifies the panel when a prompt OPENS (not only when a window
+  finalizes), so the "same or new?" banner appears the instant the question
+  exists; and a record that starts with the live prompt is the live row's own
+  app row, never a zero-width member of the chain it is still asking about.
 - `log://commits`, `diff://commit/<hash>` — commit browser (pages of 10 +
   search by hash/title).
 - `diff://turn/<id>?light=1`, `diff://file/<id>?path=<key>` (0.11.0) — the
