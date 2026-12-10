@@ -1191,6 +1191,15 @@ function ensureShell() {
       <button class="primary" id="askbar-send" disabled>Send all (⌘↵)</button>
       <span class="ver" title="Panel version — to know which build you are running"></span>
     </div>`;
+  // The turn boundary banner lives ABOVE #root, outside every render: the
+  // pending "same or new?" question and a manual cut stay visible in ALL
+  // views (0.26.1 — the question used to exist only inside the turns list).
+  const turnbar = document.createElement("div");
+  turnbar.id = "turnbar";
+  turnbar.hidden = true;
+  const rootEl = document.getElementById("root");
+  if (rootEl) document.body.insertBefore(turnbar, rootEl);
+  else document.body.appendChild(turnbar);
   document.body.append(loadbar, pile, askbar);
   const input = askbar.querySelector("#askbar-input");
   const send = askbar.querySelector("#askbar-send");
@@ -1208,6 +1217,67 @@ function ensureShell() {
   send.onclick = () => sendAllPending();
   askbar.querySelector(".ver").textContent = `v${window.__DA_BUILD ?? "?"}`;
   askbar.querySelector("#askbar-clear").onclick = () => clearAllAsks();
+}
+
+// ---- the turn boundary banner (0.26.1) ------------------------------------
+// The server answers ONE cheap per-session status: the pending question (the
+// newest new start) or a manual cut whose first prompt has not arrived yet.
+// It lives above #root so no render can hide it; the turns list's per-row
+// question is gone (one question, visible in every view).
+let turnBanner = { ask: null, newTurnAt: null };
+
+function clockOf(iso) {
+  const ms = Date.parse(String(iso ?? ""));
+  return Number.isFinite(ms)
+    ? new Date(ms).toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit" })
+    : "";
+}
+
+function paintTurnBanner() {
+  const bar = document.getElementById("turnbar");
+  if (!bar) return;
+  const ask = turnBanner.ask;
+  const cut = turnBanner.newTurnAt;
+  if (!ask && !cut) {
+    bar.hidden = true;
+    bar.textContent = "";
+    delete bar.dataset.kind;
+    return;
+  }
+  bar.hidden = false;
+  bar.textContent = "";
+  bar.dataset.kind = ask ? "ask" : "cut";
+  const label = document.createElement("span");
+  if (ask) {
+    const at = clockOf(ask.at);
+    label.textContent = `New prompt${at ? ` at ${at}` : ""} — same turn or a new one?`;
+    const same = document.createElement("button");
+    same.className = "ghost";
+    same.textContent = "↩ Same turn";
+    same.title = "The new prompt continues this turn: its files join it";
+    same.onclick = () => answerTurnDecision(ask.turn, true);
+    const fresh = document.createElement("button");
+    fresh.className = "ghost";
+    fresh.textContent = "✕ New turn";
+    fresh.title = "The new prompt is its own turn: this one ends here";
+    fresh.onclick = () => answerTurnDecision(ask.turn, false);
+    bar.append(label, same, fresh);
+    return;
+  }
+  label.textContent = `New turn started at ${clockOf(cut)} — the next prompt begins here.`;
+  bar.append(label);
+}
+
+async function refreshTurnStatus() {
+  const uri = `turn://status${sessionSid ? `?sid=${encodeURIComponent(sessionSid)}` : ""}`;
+  try {
+    const res = await withTimeout(app.readServerResource({ uri }), "turn status", 4_000, { quiet: true });
+    const data = JSON.parse(res?.contents?.[0]?.text ?? "{}");
+    turnBanner = { ask: data?.ask ?? null, newTurnAt: data?.newTurnAt ?? null };
+  } catch {
+    /* a transient read keeps the last banner: never blank a real question */
+  }
+  paintTurnBanner();
 }
 
 // One ask out, everywhere: the pile item AND its painted marks/chips. The
@@ -4971,6 +5041,7 @@ async function loadTurns(reset = false) {
   }
   renderTurns();
   resubscribe("turn://list");
+  refreshTurnStatus();
 }
 
 function openPromptCard(turn) {
@@ -5006,7 +5077,8 @@ async function answerTurnDecision(turnId, same) {
     const res = await callTool("merge_turns", { turn: turnId, same });
     if (!res?.structuredContent?.ok) throw new Error(res?.structuredContent?.message ?? "could not record");
     chip(same ? "The new prompt continues this turn." : "The new prompt is a turn of its own.");
-    loadTurns(true);
+    await refreshTurnStatus();
+    refresh(true);
   } catch (e) {
     chip(`⚠ ${e?.message ?? e}`);
   }
@@ -5020,8 +5092,10 @@ async function startNewTurnNow() {
     const res = await callTool("start_new_turn", {});
     const data = res?.structuredContent ?? {};
     if (!data.ok) throw new Error(data.message ?? "could not start a new turn");
-    chip("New turn started — the work so far stays in the previous turn.");
-    if (mode === "turns") loadTurns(true);
+    const at = clockOf(data.at);
+    chip(`New turn started${at ? ` at ${at}` : ""} — the work so far stays in the previous turn.`);
+    await refreshTurnStatus();
+    refresh(true);
   } catch (e) {
     chip(`⚠ ${e?.message ?? e}`);
   }
@@ -5125,24 +5199,6 @@ function renderTurns() {
     // Hover prefetch: the light payload is already here when the click lands.
     row.addEventListener("pointerenter", () => prefetchView(turnViewUri(t.id)));
     list.appendChild(row);
-    if (t.needsTurnDecision) {
-      const ask = document.createElement("div");
-      ask.className = "turn-ask";
-      const label = document.createElement("span");
-      label.textContent = "New prompt — same turn or a new one?";
-      const sameBtn = document.createElement("button");
-      sameBtn.className = "ghost";
-      sameBtn.textContent = "↩ Same turn";
-      sameBtn.title = "The new prompt continues this work: its files join this turn";
-      sameBtn.onclick = () => answerTurnDecision(t.id, true);
-      const newBtn = document.createElement("button");
-      newBtn.className = "ghost";
-      newBtn.textContent = "✕ New turn";
-      newBtn.title = "The new prompt is its own turn: this one ends here";
-      newBtn.onclick = () => answerTurnDecision(t.id, false);
-      ask.append(label, sameBtn, newBtn);
-      list.appendChild(ask);
-    }
   }
   root.appendChild(list);
   if (turnsState.hasMore) {
@@ -5593,11 +5649,13 @@ async function boot() {
       if (since >= 500) {
         lastReactive = Date.now();
         refresh();
+        refreshTurnStatus();
         return;
       }
       reactiveTimer = setTimeout(() => {
         lastReactive = Date.now();
         refresh();
+        refreshTurnStatus();
       }, 500 - since);
     };
     app.setNotificationHandler(ResourceUpdatedNotificationSchema, (n) => {
@@ -5612,6 +5670,7 @@ async function boot() {
     /* no reactive updates — manual ⟳ still works */
   }
   await refresh();
+  refreshTurnStatus(); // the banner asks on boot even before the first event
 }
 
 // errors with a visible STACK (0.8.3): the message alone is not enough to locate

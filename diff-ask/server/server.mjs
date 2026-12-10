@@ -2370,6 +2370,45 @@ export async function listTurns({ skip = 0, limit = TURN_PAGE, sid: scopeSid } =
   return { count: total, skip: from, limit: lim, hasMore, sessionFilter: sid || null, turns: turns.slice(0, lim) };
 }
 
+// The panel's live boundary state, in ONE cheap read of ITS session (not the
+// all-sessions list): the pending "same or new?" question and a manual cut
+// whose new turn has not started yet. The panel polls this on every turn
+// event and renders it as a banner in every view — the question used to live
+// only inside the turns LIST, so a user watching a turn diff never saw it.
+export async function turnStatus({ sid: scopeSid } = {}) {
+  const sid = scopeSid || currentSid();
+  if (!sid) return { sid: null, ask: null, newTurnAt: null };
+  const live = liveLane(sid);
+  const tap = sidTurns(sid);
+  const app = (await appTurnRecords({ sid })) ?? [];
+  const raw = mergeTurnSources(tap, app);
+  const ended = live ? raw.filter((r) => !isRunningRecord(r, live)) : raw;
+  const recs = foldTurnDecisions(ended).filter((t) => !isDeletedTurn(t));
+  const startedAt = (r) => Date.parse(r.lastStartedAt ?? r.startedAt ?? "") || 0;
+  const mine = recs.filter((r) => String(r.sid ?? "") === sid);
+  const newest = mine.reduce((a, b) => (!a || startedAt(b) > startedAt(a) ? b : a), null);
+  const pending = newest ? pendingBoundary(newest, live, turnState()) : null;
+  const ask = pending && !pending.decided
+    ? {
+        turn: newest.id,
+        at: pending.running && live ? new Date(live.startMs).toISOString() : newest.lastStartedAt,
+        running: Boolean(pending.running),
+      }
+    : null;
+  const state = turnState();
+  const cutAt = (state.cuts ?? [])
+    .filter((c) => String(c.sid ?? "") === sid)
+    .map((c) => Number(c.atMs))
+    .filter(Number.isFinite)
+    .reduce((a, b) => (a === null || b > a ? b : a), null);
+  let newTurnAt = null;
+  if (cutAt !== null) {
+    const startedSince = (live && live.startMs > cutAt) || mine.some((r) => startedAt(r) > cutAt);
+    if (!startedSince) newTurnAt = new Date(cutAt).toISOString();
+  }
+  return { sid, ask, newTurnAt };
+}
+
 export async function deleteTurn(id, { workspace = activeWorkspace } = {}) {
   await inboxLane.catch(() => {}); // no in-flight finalize may resurrect the file
   const liveSid = currentSid();
@@ -3046,6 +3085,7 @@ const RESOURCES = [
   { uri: PANEL_URI, name: "panel", mimeType: "text/html;profile=mcp-app" },
   { uri: DIFF_URI, name: "workspace-diff", mimeType: "application/json" },
   { uri: "turn://list", name: "turns", mimeType: "application/json" },
+  { uri: "turn://status", name: "turn-status", mimeType: "application/json" },
   { uri: "log://commits", name: "commits", mimeType: "application/json" },
 ];
 
@@ -3132,6 +3172,11 @@ function uriDiffData(uri) {
       const ref = decodeURIComponent(u.pathname.replace(/^\/+/, ""));
       return buildCommitDiff(ref);
     }
+  }
+  if (u.protocol === "turn:" && u.host === "status") {
+    ensureInboxWatcher();
+    const sid = u.searchParams.get("sid") ?? "";
+    return processInbox().then(() => turnStatus(sid ? { sid } : {}));
   }
   if (u.protocol === "turn:" && u.host === "list") {
     ensureInboxWatcher();

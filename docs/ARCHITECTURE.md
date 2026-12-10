@@ -166,6 +166,19 @@ power is `git` + `fs.watch`.
   keeps its own id/prompt/reply but adopts the app's `cancelled`, `taskTitle`
   and `appTurnId`; the app turnId is what the fold links, so both
   representations answer identically.
+  **The question is contextual, not a list row (0.26.1).** The list view is
+  not where the owner watches a turn — the Turns tab opens on a turn diff, so
+  a question that lived only under a list row was invisible when the next
+  prompt arrived. `turn://status` answers the panel's OWN session from one
+  per-session read (tap + `appTurnRecords({sid})`, not the all-sessions
+  `appTurnRecordsAll`, ~5–10 ms cached) with `{ask, newTurnAt}`: the pending
+  `same or new?` question (the turn id, the new start's time, whether it is
+  still running) and a manual cut whose first prompt has not landed. The panel
+  reads it on boot, after an answer/cut and on every turn event, and paints a
+  persistent banner ABOVE `#root` — outside every render — so the question's
+  two buttons and the cut's "New turn started at HH:MM — the next prompt
+  begins here" are visible from every view; the turns list's per-row
+  question is gone.
 - `log://commits`, `diff://commit/<hash>` — commit browser (pages of 10 +
   search by hash/title).
 - `diff://turn/<id>?light=1`, `diff://file/<id>?path=<key>` (0.11.0) — the
