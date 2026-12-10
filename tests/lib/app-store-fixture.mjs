@@ -88,6 +88,10 @@ export function createAppStore(dir) {
       db.prepare("insert or ignore into session (id, directory) values (?, ?)").run(sid, directory);
       if (directory) db.prepare("update session set directory = ? where id = ?").run(directory, sid);
     },
+    // The app's generated title for a session (the task label of the list).
+    rename(sid, title) {
+      db.prepare("update session set title = ? where id = ?").run(title, sid);
+    },
     // A subagent session the app created DURING a turn: child of `parentSid`,
     // spawned at `atMs`. The parent link + spawn time are what the turn's
     // history reads (0.21.0).
@@ -152,13 +156,36 @@ export function createAppStore(dir) {
       return id;
     },
     // The assistant's answer under one prompt (its summary in the turn list).
-    answer(sid, atMs, userMessageId, text) {
+    // The app stamps every message of the turn with its turnId, assistants
+    // included — that is what makes the turn's span exact.
+    answer(sid, atMs, userMessageId, text, { turnId = null } = {}) {
       const id = `msg_${randomUUID()}`;
       db.prepare("insert into message (id, session_id, time_created, time_updated, data, sequence) values (?, ?, ?, ?, ?, ?)").run(
-        id, sid, atMs, atMs, JSON.stringify({ role: "assistant", parentID: userMessageId }), 2,
+        id, sid, atMs, atMs,
+        JSON.stringify({ role: "assistant", parentID: userMessageId, ...(turnId ? { anchor: { turnId } } : {}) }),
+        2,
       );
       db.prepare("insert into part (id, message_id, session_id, time_created, data, sequence) values (?, ?, ?, ?, ?, ?)").run(
         `part_${randomUUID()}`, id, sid, atMs, JSON.stringify({ type: "text", text }), 1,
+      );
+      return id;
+    },
+    // The user's STOP: the fork persists the cancelled model request as the
+    // turn's last assistant message (error.data.turnResult = "cancelled").
+    cancelled(sid, atMs, userMessageId, { turnId = null } = {}) {
+      const id = `msg_${randomUUID()}`;
+      db.prepare("insert into message (id, session_id, time_created, time_updated, data, sequence) values (?, ?, ?, ?, ?, ?)").run(
+        id, sid, atMs, atMs,
+        JSON.stringify({
+          role: "assistant",
+          parentID: userMessageId,
+          ...(turnId ? { anchor: { turnId } } : {}),
+          error: {
+            name: "AiSdkModelAdapterError",
+            data: { message: "Model request was cancelled.", code: "model_request_cancelled", turnResult: "cancelled" },
+          },
+        }),
+        3,
       );
       return id;
     },

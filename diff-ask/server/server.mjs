@@ -28,7 +28,8 @@ import readline from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import zlib from "node:zlib";
 import { foldTurnEvent, reopenWindows, sliceByWindow, TURN_OPEN_MAX_MS, PROMPT_MAX, REPLY_MAX, TURN_LANES_CAP } from "./turn-fold.mjs";
-import { appInputSignal, appTurnFiles, appTurnRecords, artifactsRoot, dbPath } from "./app-store.mjs";
+import { appTurnFiles, appTurnRecords, appTurnRecordsAll, artifactsRoot } from "./app-store.mjs";
+import { applyStopDecisions } from "./turn-continuations.mjs";
 import { catBatchShow } from "./git-batch.mjs";
 import { createReviewStore, reviewSigOf, statSig } from "./review-store.mjs";
 
@@ -883,23 +884,12 @@ function liveLane(sid) {
   return best;
 }
 
-// The live turn AS THE USER LAST SPOKE (0.23.2): the hook lane says when the
-// turn opened, but a mid-turn steer re-opens it — the row's prompt and window
-// become the steer's, and the pre-steer work stands as a saved segment. Only
-// the task's own session can be asked; global mode has no app session.
+// The live turn is the lane the prompt opened (0.24.0): a mid-turn steer keeps
+// the app's turnId and adds its work to the SAME turn, so the row's prompt and
+// window never move (0.23.2 re-opened them at the steer and the pre-steer files
+// vanished from the live view).
 async function liveTurn(sid) {
-  const lane = liveLane(sid);
-  if (!lane || !sid) return lane;
-  const app = (await appTurnRecords({ sid })) ?? [];
-  let latest = null;
-  for (const r of app) {
-    if (Number(r.segIndex) <= 0 || !r.boundaryAt) continue;
-    const at = Date.parse(r.boundaryAt);
-    if (!Number.isFinite(at) || at < lane.startMs) continue;
-    if (!latest || at > latest.at) latest = { at, r };
-  }
-  if (!latest) return lane;
-  return { ...lane, startMs: latest.at, prompt: latest.r.prompt || lane.prompt };
+  return liveLane(sid);
 }
 
 // The union TERRITORY of every open lane (0.10.6: "only the
@@ -1032,7 +1022,11 @@ async function drainInbox() {
     openTurns.clear();
     for (const [k, v] of states) openTurns.set(k, v);
     if (ev.type === "prompt") openedAny = true;
-    if (superseded) await finalizeWindow(superseded, { interrupted: true });
+    // A superseded lane ends WHEN THE NEW PROMPT ARRIVED (the event's stamp),
+    // not when a busy server drained it: the turn list compares that stop with
+    // the live prompt to tell the two records apart.
+    if (superseded)
+      await finalizeWindow({ ...superseded, stopMs: superseded.stopMs ?? ev.atMs }, { interrupted: true });
     if (finalized) await finalizeWindow(finalized, { interrupted: false });
   }
   if (openedAny && openTurns.size) ensureTapWatcher();
@@ -1376,54 +1370,9 @@ function ensureAppWatcher() {
   }
 }
 
-// A steer writes a MESSAGE row, not a checkpoint, so the artifacts watcher
-// never sees it. The app's database does change — on every streamed token too
-// — so this watcher does not notify on writes: it compares each OPEN turn's
-// real-user input signal and repaints only when the user actually spoke
-// (0.23.2). One small indexed query per open lane per burst.
-let dbWatcher = null;
-let dbNotifyTimer = null;
-const lastInputSignal = new Map(); // sid -> signal string
-
-async function refreshLiveInputs() {
-  let changed = false;
-  for (const lane of openTurns.values()) {
-    const sig = await appInputSignal({ sid: lane.sid, fromMs: lane.startMs });
-    if (sig === null) continue; // store unreadable: make no claim
-    if (lastInputSignal.get(lane.sid) === sig) continue;
-    lastInputSignal.set(lane.sid, sig);
-    changed = true;
-  }
-  for (const sid of lastInputSignal.keys()) if (!openTurns.has(sid)) lastInputSignal.delete(sid);
-  if (changed) for (const uri of subs) sendNotification("notifications/resources/updated", { uri });
-}
-
-function ensureDbWatcher() {
-  if (dbWatcher) return;
-  const db = dbPath();
-  const dir = path.dirname(db);
-  const base = path.basename(db);
-  try {
-    dbWatcher = fs.watch(dir, (_evt, file) => {
-      if (!String(file ?? "").startsWith(base)) return; // -wal / -shm share the prefix
-      clearTimeout(dbNotifyTimer);
-      dbNotifyTimer = setTimeout(() => {
-        dbNotifyTimer = null;
-        refreshLiveInputs().catch(() => {});
-      }, 500);
-      dbNotifyTimer.unref?.();
-    });
-    dbWatcher.on("error", () => { dbWatcher?.close(); dbWatcher = null; });
-    dbWatcher.unref?.();
-  } catch {
-    /* no db dir: the live turn still repaints on checkpoints and the stop */
-  }
-}
-
 let inboxWatcher = null;
 function ensureInboxWatcher() {
   ensureAppWatcher(); // the dir may appear after boot (first turn of a session)
-  ensureDbWatcher(); // a steer lands as a message row, not a checkpoint
   if (inboxWatcher) return;
   try {
     fs.mkdirSync(DA_STATE_DIR, { recursive: true });
@@ -1620,55 +1569,108 @@ function tombstoneTurn(rec) {
   deletedCache = null;
 }
 
-// A steer does not stop the ZCode turn: the tap's prompt→stop window covers
-// the WHOLE turn, while the app's store already cuts it into segments at every
-// real user input. The merge keeps the tap record for its stable id and prompt,
-// but trims it at the turn's first steer — its files stop where the steer
-// started, and its reply becomes the last answer BEFORE the steer (the Stop
-// hook's reply is the whole turn's final one). The steer segments then stand on
-// their own.
-function trimTapAtSteers(tap, app) {
-  const steers = app.filter((r) => Number(r.segIndex) > 0 && r.boundaryAt);
-  if (!steers.length) return tap;
-  return tap.map((rec) => {
+// ---- the Stop question (0.24.0) ------------------------------------------
+// The user pressed Stop: the turn's last assistant message is the fork's
+// cancelled marker, and the panel asks "same turn or new?". The answer is a
+// DECISION keyed by the app turnId. `same` folds the session's next turn into
+// this one (turn-continuations.mjs); `new` only silences the question. The
+// decision can arrive before the next prompt exists: the fold links it the
+// moment it appears, so no "pending" state is needed.
+const STOP_DECISIONS = path.join(DA_STATE_DIR, "turn-decisions.json");
+let decisionsCache = null; // { mtimeMs, rows }
+
+function decisionRows() {
+  try {
+    const st = fs.statSync(STOP_DECISIONS);
+    if (decisionsCache?.mtimeMs === st.mtimeMs) return decisionsCache.rows;
+    const raw = JSON.parse(fs.readFileSync(STOP_DECISIONS, "utf8"));
+    const rows = Array.isArray(raw?.decisions) ? raw.decisions : Array.isArray(raw) ? raw : [];
+    decisionsCache = { mtimeMs: st.mtimeMs, rows };
+    return rows;
+  } catch {
+    return [];
+  }
+}
+
+function recordStopDecision({ sid, turnId, same }) {
+  const rows = [
+    ...decisionRows().filter((d) => !(d.sid === sid && d.turnId === turnId)),
+    { sid, turnId, same: Boolean(same), atMs: Date.now() },
+  ];
+  fs.mkdirSync(DA_STATE_DIR, { recursive: true });
+  fs.writeFileSync(STOP_DECISIONS, JSON.stringify({ v: 1, decisions: rows }));
+  decisionsCache = null;
+}
+
+const decisionKey = (sid, turnId) => `${sid}\0${turnId}`;
+function decidedStops() {
+  return new Set(decisionRows().map((d) => decisionKey(String(d.sid ?? ""), String(d.turnId ?? ""))));
+}
+
+function foldStopDecisions(records) {
+  const decisions = decisionRows();
+  if (!decisions.length) return records;
+  return applyStopDecisions(records, decisions).records;
+}
+
+// The tap's record and the app's record of the same turn are two witnesses of
+// ONE unit: the tap brings the stable id, the prompt and the hook's reply; the
+// app brings the exact cancelled marker (the Stop question), the task title
+// (the all-tasks list) and an exact stop. A tap record is enriched by the app
+// record of the SAME session whose window overlaps it; an app record no tap
+// covers stands on its own (background-task turns never fire the prompt hook).
+function mergeTurnSources(tap, app) {
+  const appBySid = new Map();
+  const appWindows = new Map(); // sid → [start, stop]
+  for (const r of app ?? []) {
+    const list = appBySid.get(r.sid) ?? [];
+    list.push(r);
+    appBySid.set(r.sid, list);
+    const windows = appWindows.get(r.sid) ?? [];
+    windows.push([Date.parse(r.startedAt) || 0, Date.parse(r.stoppedAt) || 0]);
+    appWindows.set(r.sid, windows);
+  }
+  const tapWindows = []; // [sid, start, stop, hit]
+  const enriched = tap.map((rec) => {
     const start = Date.parse(rec.startedAt ?? "") || 0;
     const stop = Date.parse(rec.stoppedAt ?? "") || start;
-    let cut = null;
-    for (const s of steers) {
-      const at = Date.parse(s.boundaryAt);
-      if (!(at > start && at <= stop)) continue;
-      if (!cut || at < cut.at) cut = { at, s };
-    }
-    if (!cut) return rec;
-    const opener = app.find(
-      (r) => r.parentTurnId === cut.s.parentTurnId && Number(r.segIndex) === 0,
-    );
-    return {
-      ...rec,
-      stoppedAt: new Date(cut.at).toISOString(),
-      exactStop: true, // the boundary is exact: the next segment starts here
-      ...(opener ? { reply: opener.reply } : {}),
-    };
+    const hit = (appBySid.get(rec.sid) ?? []).find((r) => {
+      const s = Date.parse(r.startedAt) || 0;
+      const e = Date.parse(r.stoppedAt) || s;
+      return windowsOverlap(s, e, start, stop);
+    });
+    tapWindows.push([rec.sid, start, stop]);
+    return hit
+      ? { ...rec, cancelled: hit.cancelled, taskTitle: hit.taskTitle, appTurnId: hit.id }
+      : rec;
   });
+  const extra = (app ?? []).filter((r) => {
+    const s = Date.parse(r.startedAt) || 0;
+    const e = Date.parse(r.stoppedAt) || s;
+    return !tapWindows.some(
+      ([sid, a, b]) => sid === r.sid && windowsOverlap(s, e, a, b),
+    );
+  });
+  return [...enriched, ...extra.map((r) => ({ ...r, appTurnId: r.id }))];
 }
 
 async function sidTurnsAsync(scopeSid) {
   const sid = scopeSid || currentSid();
   const tap = sidTurns(scopeSid);
   if (!sid) return tap.filter((t) => !isDeletedTurn(t));
-  const app = await appTurnRecords({ sid });
-  if (!app) return tap.filter((t) => !isDeletedTurn(t));
-  const trimmed = trimTapAtSteers(tap, app);
-  const tapWindows = trimmed.map((t) => {
-    const s = Date.parse(t.startedAt ?? "") || 0;
-    return [s, Date.parse(t.stoppedAt ?? "") || s];
-  });
-  const extra = app.filter((r) => {
-    const s = Date.parse(r.startedAt);
-    const e = Date.parse(r.stoppedAt);
-    return !tapWindows.some(([a, b]) => windowsOverlap(s, e, a, b));
-  });
-  return [...trimmed, ...extra]
+  const app = (await appTurnRecords({ sid })) ?? [];
+  return foldStopDecisions(mergeTurnSources(tap, app))
+    .filter((t) => !isDeletedTurn(t))
+    .sort((a, b) => Date.parse(b.stoppedAt) - Date.parse(a.stoppedAt));
+}
+
+// The Turns tab is the history of the whole app (0.24.0): every task's turns,
+// not only the calling session's (the bot mirror drives its own session, and
+// its turns are exactly as real as a desktop prompt's).
+async function allTurnsAsync() {
+  const tap = readTurnFiles();
+  const app = (await appTurnRecordsAll()) ?? [];
+  return foldStopDecisions(mergeTurnSources(tap, app))
     .filter((t) => !isDeletedTurn(t))
     .sort((a, b) => Date.parse(b.stoppedAt) - Date.parse(a.stoppedAt));
 }
@@ -1975,11 +1977,15 @@ async function buildTurnBundle(id, { workspace = activeWorkspace, resolveFocus =
         };
     rec = { id: "latest", workspace: lane.cwd, prompt: lane.prompt, reply: "", startedAt, stoppedAt };
   } else {
-    const saved = await sidTurnsAsync(scopeSid);
+    // Every task's turns: a turn opened in another session (the bot mirror,
+    // a background wake-up) is a real turn and its id must resolve here.
+    const saved = await allTurnsAsync();
     rec = saved.find((t) => t.id === id) ?? null;
     if (!rec && id === "latest") {
-      // no open turn (for this session): the session's last saved turn
-      rec = saved[0] ?? null;
+      // no open turn (for this session): THIS session's last saved turn —
+      // never another task's.
+      const mine = sid ? saved.filter((t) => String(t.sid ?? "") === sid) : saved;
+      rec = mine[0] ?? null;
     }
     // Read-time attribution (0.10.6): records stored BEFORE the territory
     // rules carry repos captured machine-wide — drop repos that are OTHER
@@ -2224,23 +2230,40 @@ export async function listTurns({ skip = 0, limit = TURN_PAGE, sid: scopeSid } =
   // scopeSid: the panel's EXPLICIT task (turn://list?sid=…) — resources/read
   // carries no request context, and the cached sid is whoever called any
   // tool last; the panel's view must follow ITS OWN task, always (0.10.8).
+  // The LIST is every task's history (0.24.0); the sid only decides which open
+  // turn is "live" for this panel.
   const sid = scopeSid || currentSid();
-  // The live turn only belongs to this view when it is THIS session's turn
-  // (global mode serves the newest open lane — the last-processed window).
   const live = await liveTurn(sid);
-  const recs = (await sidTurnsAsync(scopeSid)).filter((r) => {
-    // The running turn is ALREADY the live row: its derived record is the one
-    // that STARTS inside the live window (its first checkpoint comes after the
-    // prompt). A turn that ENDED at the live prompt — the one it superseded —
-    // starts before it and stays: filtered by START, never by end.
+  const recs = (await allTurnsAsync()).filter((r) => {
+    // The running turn is ALREADY the live row. A record of THIS session is
+    // that turn when it is still growing past the prompt: its end sits after
+    // the live start. The turn it superseded ends AT the prompt (the fold
+    // stamps that exact stop) and stays listed.
     if (!live) return true;
-    const s = Date.parse(r.startedAt ?? "") || 0;
-    return s < live.startMs - 1000;
+    if (String(r.sid ?? "") !== String(live.sid ?? "")) return true;
+    const e = Date.parse(r.stoppedAt ?? "") || 0;
+    return e <= live.startMs + 2000;
   });
   const total = recs.length + (live ? 1 : 0);
   const from = Math.max(0, Math.min(Number(skip) || 0, total));
   const lim = Math.max(1, Math.min(Number(limit) || TURN_PAGE, 100));
   const preview = (s) => String(s ?? "").split("\n")[0].slice(0, TURN_PREVIEW_MAX);
+  const taskOf = (t) => String(t.taskTitle || (t.workspace ? path.basename(String(t.workspace)) : ""));
+  // The Stop question belongs to a session's NEWEST stopped turn: older stops
+  // are history once later work went on (the store holds 100+), and the newest
+  // answer is the one whose continuation is still open. An undecided turn
+  // keeps asking even after the next prompt arrived — that prompt is exactly
+  // what the answer folds.
+  const decided = decidedStops();
+  const latestStopped = new Map(); // sid → the newest cancelled record's id
+  for (const r of recs) {
+    if (!r.cancelled || latestStopped.has(r.sid)) continue;
+    latestStopped.set(r.sid, r.id);
+  }
+  const stopQuestion = (t) =>
+    Boolean(t.cancelled) &&
+    latestStopped.get(t.sid) === t.id &&
+    !decided.has(decisionKey(String(t.sid ?? ""), String(t.appTurnId ?? t.id)));
   const at = async (i) => {
     if (live && i === 0)
       return {
@@ -2250,10 +2273,13 @@ export async function listTurns({ skip = 0, limit = TURN_PAGE, sid: scopeSid } =
         prompt: preview(live.prompt),
         reply: "",
         workspace: live.cwd,
+        task: taskOf({ workspace: live.cwd }),
         repoCount: 0,
         fileCount: 0,
         isLive: true,
         interrupted: false,
+        cancelled: false,
+        needsStopDecision: false,
       };
     const t = recs[i - (live ? 1 : 0)];
     // The row counts what the turn's view will show (0.10.10): the app's
@@ -2266,10 +2292,13 @@ export async function listTurns({ skip = 0, limit = TURN_PAGE, sid: scopeSid } =
       prompt: preview(t.prompt),
       reply: preview(t.reply),
       workspace: t.workspace,
+      task: taskOf(t),
       repoCount: items ? appRepoCount(items) : (t.repos ?? []).length,
       fileCount: items ? items.length : turnFileCount(t),
       isLive: false,
       interrupted: Boolean(t.interrupted),
+      cancelled: Boolean(t.cancelled),
+      needsStopDecision: stopQuestion(t),
     };
   };
   const turns = [];
@@ -2281,7 +2310,7 @@ export async function listTurns({ skip = 0, limit = TURN_PAGE, sid: scopeSid } =
 
 export async function deleteTurn(id, { workspace = activeWorkspace } = {}) {
   await inboxLane.catch(() => {}); // no in-flight finalize may resurrect the file
-  const rec = (await sidTurnsAsync()).find((t) => t.id === id);
+  const rec = (await allTurnsAsync()).find((t) => t.id === id);
   if (!rec) return { error: "unknown_turn", message: `I could not find turn "${id}".` };
   try {
     fs.rmSync(path.join(TURNS2_DIR, `${rec.id}.json`), { force: true });
@@ -2289,7 +2318,25 @@ export async function deleteTurn(id, { workspace = activeWorkspace } = {}) {
   // A turn the app derived has no tap file: the tombstone (by window) hides it
   // and any tap record of the same window, so neither representation comes back.
   tombstoneTurn(rec);
-  return { ok: true, remaining: (await sidTurnsAsync()).length };
+  return { ok: true, remaining: (await allTurnsAsync()).length };
+}
+
+/**
+ * The panel's answer to the Stop question: "same turn" folds the session's
+ * next turn into this one (its files, span and final answer join the record);
+ * "new" only silences the question. Keyed by the app turnId, so a tap record
+ * and its app record answer identically.
+ */
+export async function mergeTurns({ turn, same = false } = {}) {
+  const rec = (await allTurnsAsync()).find((t) => t.id === String(turn ?? ""));
+  if (!rec) return { error: "unknown_turn", message: `I could not find turn "${turn}".` };
+  recordStopDecision({
+    sid: String(rec.sid ?? ""),
+    turnId: String(rec.appTurnId ?? rec.id),
+    same: Boolean(same),
+  });
+  for (const uri of subs) sendNotification("notifications/resources/updated", { uri });
+  return { ok: true, turn: rec.id, same: Boolean(same) };
 }
 
 export async function clearTurns({ workspace = activeWorkspace } = {}) {
@@ -2770,7 +2817,7 @@ const TOOLS = [
   {
     name: "list_turns",
     description:
-      "List recorded turns (newest first, paginated in small pages — use skip to page deeper): a turn is one prompt→stop window. Turns are SCOPED to the session making the call when it is known (panel/model request context), otherwise global across sessions. Each entry: id, startedAt/stoppedAt, a PREVIEW of the user prompt and the agent's reply, how many repos/worktrees were touched and how many files changed. The first entry may be the OPEN turn (isLive); call get_turn_diff for the full prompt and its files.",
+      "List recorded turns (newest first, paginated in small pages — use skip to page deeper): a turn is one ZCode turnId, from the prompt that opened it to its final answer (a mid-turn steer stays in the SAME turn). The list spans EVERY session — the bot mirror's turns and background-task turns included — and each row carries its task label; the OPEN turn of the calling session is the live row. Each entry: id, startedAt/stoppedAt, a PREVIEW of the prompt and the reply, the task, how many repos/worktrees were touched and how many files changed. The first entry may be the OPEN turn (isLive); call get_turn_diff for the full prompt and its files.",
     inputSchema: {
       type: "object",
       properties: {
@@ -2808,6 +2855,19 @@ const TOOLS = [
       type: "object",
       properties: { id: { type: "string" } },
       required: ["id"],
+    },
+  },
+  {
+    name: "merge_turns",
+    description:
+      "Answer the panel's Stop question for a stopped turn. same=true means the NEXT turn of the same session is the same unit of work: its files, span and final answer join this record and it is not listed separately. same=false means it was a new turn (it only silences the question). The panel calls this from the stopped row's buttons.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        turn: { type: "string", description: "The stopped turn's id (as listed)." },
+        same: { type: "boolean", description: "true = the next turn continues this one; false = new turn." },
+      },
+      required: ["turn", "same"],
     },
   },
   {
@@ -3072,6 +3132,25 @@ async function handleRequest(msg) {
           return {
             structuredContent: data,
             content: [{ type: "text", text: data.ok ? `Turn deleted (${data.remaining} left).` : data.message }],
+          };
+        }
+        case "merge_turns": {
+          data = await mergeTurns({
+            turn: String(params.arguments?.turn ?? ""),
+            same: Boolean(params.arguments?.same),
+          });
+          return {
+            structuredContent: data,
+            content: [
+              {
+                type: "text",
+                text: data.ok
+                  ? data.same
+                    ? "The next turn is folded into this one."
+                    : "Recorded as a new turn."
+                  : data.message,
+              },
+            ],
           };
         }
         case "write_file": {

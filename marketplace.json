@@ -4,7 +4,7 @@
     {
       "name": "diff-ask",
       "source": "./diff-ask",
-      "version": "0.23.6",
+      "version": "0.24.0",
       "description": "Ask questions about your workspace diff, anchored to exact lines: hover + to question a line, drag line numbers for ranges, free-form questions from the ask bar, one message with everything. Two tabs: Turns (the files each turn wrote — its own tools plus the subagents it spawned, grouped by repo and folder) and Work by repository (defaults to the repo the last turn wrote the most in, with its own commit browser).",
       "displayName": "Diff Ask"
     }

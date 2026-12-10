@@ -4,11 +4,10 @@
 // Denotation: «what every turn wrote» — the app's turn windows (turn_usage)
 // joined with the workspace checkpoints it persisted for each one, through
 // the same edge and pure layer the panel runs (app-store.appTurnFiles →
-// turn-files aggregate). A ZCode turn keeps running through a steer, so one
-// turn_usage row can span several user messages: the app's own records cut it
-// per real user input (app-store.appTurnRecords → turn-split), and this tool
-// prints the same segments the panel lists. No panel, no MCP server, nothing
-// else to break: when the Diff Ask UI is dead, this still answers.
+// turn-files aggregate). A ZCode turn keeps its turnId through a mid-turn
+// steer, so one turn_usage row IS one turn (0.24.0: the per-input segments of
+// 0.23.2 are gone). No panel, no MCP server, nothing else to break: when the
+// Diff Ask UI is dead, this still answers.
 //
 // Read-only over the app's private store (the dbPath/artifacts env seams of
 // app-store.mjs). Files carry a derived status letter, not git's: A =
@@ -39,10 +38,9 @@ function turnWindows(db, sinceMs, untilMs, sessionFilter) {
 }
 
 // Everything the owner asks of a turn: window, session, and per file —
-// status letter and the aggregate's own line counts. A ZCode turn keeps
-// running through a steer, so one turn_usage row can span several user
-// messages: the app's records already cut it at each one (turn-split), and
-// this reports the same segments the panel lists — never one lumped row.
+// status letter and the aggregate's own line counts. A ZCode turn keeps its
+// turnId through a steer, so one turn_usage row is one turn; its files are the
+// app's own record (checkpoints of the session plus every agent it spawned).
 export async function turnsSince({ sinceMs, untilMs = Date.now(), sessionFilter = "" } = {}) {
   const db = new DatabaseSync(dbPath(), { readOnly: true });
   try {
@@ -54,38 +52,31 @@ export async function turnsSince({ sinceMs, untilMs = Date.now(), sessionFilter 
     };
     const out = [];
     for (const w of windows) {
-      const segments = (await recordsFor(w.session_id))
-        .filter((r) => (w.turn_id ? r.parentTurnId === w.turn_id : true))
-        .filter(
-          (r) =>
-            Date.parse(r.stoppedAt) >= w.started_at && Date.parse(r.startedAt) <= w.completed_at,
-        )
-        .sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt));
-      // The app's truth when it has the session; the turn_usage window alone
-      // otherwise (a bot line, a store that cannot be read).
-      const parts = segments.length
-        ? segments.map((r) => ({ rec: r, fromMs: Date.parse(r.startedAt), toMs: Date.parse(r.stoppedAt) }))
-        : [{ rec: null, fromMs: w.started_at, toMs: w.completed_at }];
-      for (const part of parts) {
-        const changes = (await appTurnFiles({ sid: w.session_id, fromMs: part.fromMs, toMs: part.toMs })) ?? [];
-        out.push({
-          sid: w.session_id,
-          title: w.title,
-          prompt: part.rec?.prompt ?? "",
-          startedAt: new Date(part.fromMs).toISOString(),
-          completedAt: new Date(part.toMs).toISOString(),
-          minutes: Math.round((part.toMs - part.fromMs) / 60_000),
-          status: w.status,
-          files: changes.map((f) => ({
-            status: f.before === null ? "A" : f.after === undefined ? "D" : "M",
-            additions: f.additions,
-            deletions: f.deletions,
-            writes: f.writeCount,
-            tools: f.toolNames,
-            path: f.path,
-          })),
-        });
-      }
+      // The app's record is the truth when it has this turn: its span is the
+      // turn's own messages (the steer's work included) and its file list the
+      // subagents' too. The turn_usage window alone answers otherwise.
+      const rec = (await recordsFor(w.session_id)).find((r) => r.id === w.turn_id) ?? null;
+      const fromMs = rec ? Date.parse(rec.startedAt) : w.started_at;
+      const toMs = rec ? Date.parse(rec.stoppedAt) : w.completed_at;
+      const changes = (await appTurnFiles({ sid: w.session_id, fromMs, toMs })) ?? [];
+      out.push({
+        sid: w.session_id,
+        title: w.title,
+        prompt: rec?.prompt ?? "",
+        startedAt: new Date(fromMs).toISOString(),
+        completedAt: new Date(toMs).toISOString(),
+        minutes: Math.round((toMs - fromMs) / 60_000),
+        status: w.status,
+        cancelled: Boolean(rec?.cancelled),
+        files: changes.map((f) => ({
+          status: f.before === null ? "A" : f.after === undefined ? "D" : "M",
+          additions: f.additions,
+          deletions: f.deletions,
+          writes: f.writeCount,
+          tools: f.toolNames,
+          path: f.path,
+        })),
+      });
     }
     out.sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt));
     return out;

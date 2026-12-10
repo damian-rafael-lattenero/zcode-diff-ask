@@ -78,8 +78,8 @@ power is `git` + `fs.watch`.
   commits made IN the window + the files dirty at the end + the files touched
   outside any repo. One JSON per turn in `turns2/`, global across sessions;
   `latest` diffs the open turn against the LIVE tree. A mid-turn STEER does
-  not open a new ZCode turn (and fires no hook), but the app's message store
-  cuts the window per user input — see "A steer is a turn (0.23.2)" below.
+  not open a new ZCode turn (and fires no hook): it stays in the SAME turn —
+  see "The turn is the turnId, whole (0.24.0)" below.
   **Recording is a pure per-session fold (0.10.8, `turn-fold.mjs`)**: the
   inbox is an append-only log and the open state is its fold into ONE lane
   per sid — the reader's identity (the sticky request-context sid in the
@@ -116,28 +116,49 @@ power is `git` + `fs.watch`.
   even when two sessions touch one path. Spawned outside the window → not the
   turn's; a resumed child keeps its original spawn time (the unit is the
   agent the turn spawned).
-  **A steer is a turn (0.23.2).** ZCode keeps the SAME turn running when the
-  user steers mid-answer — soft ("⏳ Soft steer") or hard ("⚡ Cut and
-  continue") — and no prompt hook fires, so the prompt→stop window alone
-  lumped the steer's work into the opening prompt's turn. The app's store
-  names every real user message that entered the turn (`anchor.turnId`, its
-  `time_created` = the instant it was persisted into the history — the drain
-  for a guide — and the assistant answer under that message id), so
-  `appTurnRecords` cuts each turnId group at those boundaries through the
-  PURE `turn-split.mjs` (laws S1–S6: partition, order, opener owns its turn,
-  the boundary belongs to the new segment, totality, idempotence) and lists
-  one record per user message; a steer that wrote nothing is still a turn.
-  The server merge trims the tap's record at the turn's first steer — its
-  reply becomes the answer BEFORE the steer (the Stop hook's reply is the
-  whole turn's final one) and its stop is exact, no late-flush band — and
-  lets the later segments stand alone. `turn://list`'s live row and
-  `diff://turn/latest` re-open at the latest steer (prompt, window and
-  files), while the pre-steer work stays its own saved segment. A debounced
-  watcher on the app's database compares each open turn's real-user input
-  signal and repaints only when the user actually spoke (the store also
-  changes on every streamed token, so raw writes never notify).
-  Known gap: the app's panel also hides generated-UI source files
-  (`::visualize` references parsed from the reply) — not ported here.
+  **The turn is the turnId, whole (0.24.0).** ZCode keeps the same turn
+  running when the user steers mid-answer — soft ("⏳ Soft steer") or hard
+  ("⚡ Cut and continue") — and every message and checkpoint it produces still
+  carries the opening message's `turnId`. So a steer is NOT a boundary: the
+  record's prompt is the opener, its reply is the last assistant answer (under
+  the steer when there was one), and its files are everything the turn wrote.
+  0.23.2 had cut the turn per real user message and the pre-steer files
+  disappeared from the live view; this reverts it (turn-split.mjs is gone).
+  The span is the turn's own MESSAGES — opener time → last message time, with
+  the checkpoints as a floor/ceiling — not its first checkpoint. That is what
+  attributes a spawned agent correctly: `spawnedSessions` reads the descendants
+  of the session whose root spawn time falls inside the span, and an agent
+  spawned between the prompt and the parent's first write now belongs to the
+  turn instead of falling outside the checkpoint window. The turn's own
+  checkpoints inside the span are still the parent's half of the file list
+  (`appTurnFiles`), merged in write order with the agents' rows (read whole —
+  a background agent keeps writing after the parent answered). A turn with NO
+  checkpoint of its own is listed when a checkpointed descendant sits under it
+  and its spawn time is inside the span (the delegation-only turn, e.g. a
+  background wake-up that only spawned agents).
+  **The list is the whole app's.** `appTurnRecordsAll` derives every top-level
+  session's turns from ONE store read (incremental: a per-session cache keyed
+  by that session's checkpoint and message aggregates, so a running turn
+  re-reads one session instead of 140k messages), and `listTurns` merges them
+  with the tap records. Each row carries its session title as the task label —
+  the bot mirror's session (`~/.zcode/bot-kotlin/state/last-prompt.json` names
+  it) and a background-task session are as visible as the current task's. The
+  calling sid still decides which open lane is the live row and `latest`'s
+  fallback; it never filters the list.
+  **A stopped turn asks "same turn or new?"** The fork persists the user's
+  Stop as the turn's last assistant message with `error.data.turnResult:
+  "cancelled"`. The list row carries `cancelled` and, for a session's newest
+  stopped turn with no answer yet, `needsStopDecision`; the panel renders the
+  question under the row with two buttons. The answer is a DECISION persisted
+  in `turn-decisions.json` (keyed by the app turnId) and applied by the pure
+  `turn-continuations.mjs` fold to the MERGED list: "same" folds the session's
+  next turn into the answered one (span, reply, cancelled marker; the next row
+  disappears), "new" only silences the question. A decision that arrives
+  before the next prompt exists links it on the first read that sees it — no
+  pending state, the fold is deterministic from the store plus the decisions.
+  The tap record keeps its own id/prompt/reply but adopts the app's
+  `cancelled`, `taskTitle` and `appTurnId`; the app turnId is what the fold
+  links, so both representations answer identically.
 - `log://commits`, `diff://commit/<hash>` — commit browser (pages of 10 +
   search by hash/title).
 - `diff://turn/<id>?light=1`, `diff://file/<id>?path=<key>` (0.11.0) — the

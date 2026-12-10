@@ -50,8 +50,8 @@ test("appTurnRecords: turns come from the checkpoints, prompt from the message s
   assert.equal(t.workspace, "/tmp/proj");
   assert.equal(t.prompt, "Expose /rag/answer as a rag_answer tool");
   assert.equal(t.reply, "Done: the tool is exposed.");
-  assert.equal(t.startedAt, iso(T + 2000), "the window starts at the FIRST checkpoint");
-  assert.equal(t.stoppedAt, iso(T + 3000), "and ends at the LAST one");
+  assert.equal(t.startedAt, iso(T), "the window starts at the PROMPT (an agent spawned before the first write counts)");
+  assert.equal(t.stoppedAt, iso(T + 3000), "and ends at the turn's last message/checkpoint");
   assert.equal(t.source, "app");
 });
 

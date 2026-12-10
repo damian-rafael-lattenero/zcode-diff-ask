@@ -67,18 +67,20 @@ present (the `main.js` case), one small — and asserts each paints: the first
 two through the ROW path with exact changed/deleted text and the rust grammar
 fetched on demand, the small one through the whole-file path.
 
-0.23.2 makes a mid-turn steer a turn. `tests/turn-split.test.mjs` pins the pure
-laws S1–S6 (the checkpoint partition, half-open order, the opener owning its
-turn, a mark exactly at a boundary belonging to the NEW input, totality,
-idempotence). `tests/server-app-steers.test.mjs` runs the REAL edge against a
-fake app store whose rows carry the shapes the app writes: a soft steer and a
-cut-and-continue both split the turn into records with their own prompt, reply
-and window; a queued message does not split; a steer that wrote nothing is
-still a turn; the tap's record is trimmed at the first steer (reply = the
-pre-steer answer) and the diff of each segment holds only its own files; the
-live row and `latest` re-open at the newest steer; deleting a steer does not
-hide its predecessor. `tests/tools-turns.test.mjs` proves `fleet turns` reports
-the same segments instead of one lumped `turn_usage` row.
+0.24.0 makes the turn the app's turnId, whole. `tests/server-app-steers.test.mjs`
+runs the REAL edge against a fake app store whose rows carry the shapes the app
+writes: a soft steer and a cut-and-continue stay ONE record (opener prompt,
+both files, the steer's final answer); a queued message does not become the
+running turn's prompt; the live row keeps the opener and `latest` keeps every
+file; a turn whose last assistant message was cancelled says so (the Stop
+question's signal); an agent spawned before the parent's first write belongs to
+the turn; a delegation-only turn is listed by its agent's files; the list spans
+tasks with their labels; deleting a turn removes the whole unit; and answering
+"same" folds the next turn's files, reply and span into the stopped one.
+`tests/turn-continuations.test.mjs` pins the pure fold laws K1–K5 (next only,
+transitive chains on the root, `new` hides nothing, identity, safe on unknown
+turns and cycles) plus the pending answer that links the turn when it lands.
+`tests/tools-turns.test.mjs` proves `fleet turns` reports the same whole turn.
 
 0.23.4 covers the two ways the delta used to never appear. In
 `tests/server-review.test.mjs`, a 220k-char file (over the old snapshot cap,

@@ -4950,6 +4950,19 @@ async function deleteTurnById(id) {
   }
 }
 
+// The Stop question (0.24.0): the user stopped the turn; the next prompt is
+// either the SAME unit of work (its files join this record) or a new turn.
+async function answerStop(turnId, same) {
+  try {
+    const res = await callTool("merge_turns", { turn: turnId, same });
+    if (!res?.structuredContent?.ok) throw new Error(res?.structuredContent?.message ?? "could not record");
+    chip(same ? "The next prompt continues this turn." : "The next prompt will be a new turn.");
+    loadTurns(true);
+  } catch (e) {
+    chip(`⚠ ${e?.message ?? e}`);
+  }
+}
+
 function renderTurns() {
   const root = document.getElementById("root");
   hideSelPop("re-render"); // replaces the rows any popup anchors to
@@ -4964,7 +4977,7 @@ function renderTurns() {
   const count = document.createElement("span");
   count.className = "turns-count";
   count.textContent = turnsState.total
-    ? `${turnsState.total} turn${turnsState.total === 1 ? "" : "s"} of this task · showing ${turnsState.list.length}${turnsState.sessionFilter ? "" : " (all)"}`
+    ? `${turnsState.total} turn${turnsState.total === 1 ? "" : "s"} · showing ${turnsState.list.length}${turnsState.sessionFilter ? "" : " (all tasks)"}`
     : "";
   const clear = document.createElement("button");
   clear.className = "ghost danger";
@@ -4993,7 +5006,7 @@ function renderTurns() {
     if (turnsLoading) return paintListSkeleton(root, "turns");
     const st = document.createElement("div");
     st.className = "state";
-    st.textContent = "No turns yet. Every message in the session opens a turn and the end of the answer closes it: each one lists the files it wrote, just like ZCode's end-of-turn summary.";
+    st.textContent = "No turns yet. Every prompt opens a turn and the final answer closes it: each one lists the files it wrote — every task's turns appear here, each labeled with its task.";
     root.appendChild(st);
     return;
   }
@@ -5025,6 +5038,7 @@ function renderTurns() {
     row.querySelector(".turn-prompt").textContent = (t.prompt || "(no text)").split("\n")[0];
     row.querySelector(".turn-prompt").title = [t.prompt, t.reply].filter(Boolean).join("\n\n");
     const meta = [];
+    if (t.task) meta.push(t.task);
     if (t.repoCount) meta.push(`${t.repoCount} repo${t.repoCount === 1 ? "" : "s"}`);
     if (t.fileCount) meta.push(`${t.fileCount} file${t.fileCount === 1 ? "" : "s"}`);
     if (t.reply) meta.push(`💬 ${t.reply.split("\n")[0].slice(0, 90)}`);
@@ -5032,6 +5046,7 @@ function renderTurns() {
     if (t.isLive) row.querySelector(".turn-live").textContent = "live";
     else row.querySelector(".turn-del").remove(); // live row has no file to delete
     if (t.interrupted) row.querySelector(".turn-live").textContent = "interrupted";
+    if (t.cancelled) row.querySelector(".turn-live").textContent = "stopped";
     row.querySelector(".turn-prompt-btn").onclick = (e) => {
       e.stopPropagation();
       openPromptCard(t);
@@ -5046,6 +5061,24 @@ function renderTurns() {
     // Hover prefetch: the light payload is already here when the click lands.
     row.addEventListener("pointerenter", () => prefetchView(turnViewUri(t.id)));
     list.appendChild(row);
+    if (t.needsStopDecision) {
+      const ask = document.createElement("div");
+      ask.className = "turn-stop-ask";
+      const label = document.createElement("span");
+      label.textContent = "Stopped — was the next prompt the same turn?";
+      const sameBtn = document.createElement("button");
+      sameBtn.className = "ghost";
+      sameBtn.textContent = "↩ Same turn";
+      sameBtn.title = "The next prompt continues this work: its files join this turn";
+      sameBtn.onclick = () => answerStop(t.id, true);
+      const newBtn = document.createElement("button");
+      newBtn.className = "ghost";
+      newBtn.textContent = "✕ New turn";
+      newBtn.title = "The next prompt starts a new turn";
+      newBtn.onclick = () => answerStop(t.id, false);
+      ask.append(label, sameBtn, newBtn);
+      list.appendChild(ask);
+    }
   }
   root.appendChild(list);
   if (turnsState.hasMore) {

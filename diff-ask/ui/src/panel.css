@@ -1016,6 +1016,19 @@ button.filt.on::after {
 }
 .turn-live:empty { display: none; }
 .turn-row button { flex: none; padding: 2px 7px; font-size: 12px; }
+/* The Stop question sits UNDER its row: the answer decides whether the next
+   prompt joins this turn or starts a new one (0.24.0). */
+.turn-stop-ask {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px 8px 42px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--muted);
+}
+.turn-stop-ask span { flex: 1; min-width: 0; }
+.turn-stop-ask button { flex: none; padding: 2px 8px; font-size: 12px; }
 .turn-day {
   margin: 12px 0 2px;
   padding: 2px 10px;
