@@ -39,9 +39,9 @@ proves the whole loop, not just the DOM state.
 0.22.0 extends both: the store tests cover the reviewed-text snapshots
 (persistence, per-file and total caps, v1→v2 upgrade, a ref that escapes the
 dir, orphan GC), the server tests assert `reviewStale` plus the baseline text
-per view, and the same e2e section now waits for the "Since you reviewed"
-mini-diff (its rows contain the reviewed and the current line), then re-checks
-the box and asserts the delta disappears.
+per view, and the same e2e section now waits for the since-review mini-diff
+(its rows contain the reviewed and the current line), then re-checks the box
+and asserts the delta disappears.
 
 0.22.1 adds the two cases that made the delta silently vanish: a working-view
 file the content budget left without `after` (251 files; the reviewed one
@@ -93,6 +93,14 @@ showing a delta. 0.23.5 pins the raised cap in
 `tests/review-store.test.mjs`: the default store keeps a 700k baseline (a
 turn's checkpoint text has no reader cap) and refuses one past 1M chars, with
 the mark still landing.
+
+0.26.0 pins the delta's READABILITY, not just its existence: e2e section Y
+asserts the mini-diff has no "N unmodified lines" banner and no inner file
+header (`(reviewed)` gone), its header carries the exact +N −M hunk counts,
+and a `.full-diff-head` bar labels the main diff with its own baseline and
+the fact that it repeats the Δ above. The same run repairs section X, stale
+since 0.25.0: a new prompt now CONTINUES the open turn unless the owner cuts,
+so the no-writes turn presses **New turn** first and is stamped after the cut.
 
 ## Why this shape
 

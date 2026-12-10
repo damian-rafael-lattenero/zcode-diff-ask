@@ -2625,10 +2625,14 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
 
     // The fixture tree is dirty all over (the rig's edits) and the shell file
     // exists on disk: a turn that wrote NOTHING shows nothing, like the app.
+    // 0.25.0: a new prompt CONTINUES the open turn unless the owner cuts, so
+    // cut here — otherwise this empty prompt folds into the previous row and
+    // no second row (the subject of this check) is ever created.
+    await evalJs(`fetch("/mcp", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ tool: "start_new_turn", args: {}, meta: { "com.zcode/request-context": { session_id: ${JSON.stringify(xSid)} } } }) }).then((r) => r.json())`);
     const x2 = `X-sin-escrituras-${Date.now().toString(36)}`;
-    // Real turns sit tens of seconds apart; stamp this one 30 s after the
-    // first one's stop so the two windows never touch.
-    const t0x2 = t0x + 3000 + 30_000;
+    // The cut above is "now": stamp this turn AFTER it, so the boundary is a
+    // cut before the prompt (not a late cut over a turn already running).
+    const t0x2 = Date.now() + 1000;
     sendTurnEvent({ type: "prompt", sid: xSid, cwd: REPO, prompt: x2, at: new Date(t0x2).toISOString() });
     sendTurnEvent({ type: "stop", sid: xSid, cwd: REPO, reply: "nada", at: new Date(t0x2 + 1000).toISOString() });
     const p2 = await until(async () => evalJs(`(() => {
@@ -2731,12 +2735,29 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
       const sr = box?.querySelector("diffs-container")?.shadowRoot;
       const rows = sr ? [...sr.querySelectorAll("[data-line]")].map((r) => r.textContent ?? "") : [];
       if (!chip || chip.hidden || !box || !rows.length) return null;
-      return { chip: chip.textContent, rows };
+      return {
+        chip: chip.textContent,
+        rows,
+        srText: sr.textContent ?? "",
+        stats: box.querySelector(".sr-stats")?.textContent ?? "",
+        full: e.section.querySelector(".full-diff-head")?.textContent ?? "",
+      };
     })()`, 15000);
     check(!!yDelta, `Y: the header says the file changed since the review (${JSON.stringify(yDelta?.chip)})`);
     check((yDelta?.rows ?? []).some((t) => t.includes("reviewed_edit")) &&
       (yDelta?.rows ?? []).some((t) => t.includes("def render(tokens):")),
       `Y: the delta block shows reviewed→current (${JSON.stringify((yDelta?.rows ?? []).slice(0, 8))})`);
+    // 0.26.0: the delta is changed hunks ONLY — no inner file header and no
+    // "N unmodified lines" banners, and its header labels the size. The main
+    // diff below is explicitly named with its own baseline.
+    check(!/unmodified line/.test(yDelta?.srText ?? ""),
+      `Y: the delta shows changed hunks only (${JSON.stringify((yDelta?.srText ?? "").slice(0, 120))})`);
+    check(!(yDelta?.srText ?? "").includes("(reviewed)"),
+      "Y: the delta does not repeat the file header inside the block");
+    check(/\+\d+/.test(yDelta?.stats ?? "") && /−\d+/.test(yDelta?.stats ?? ""),
+      `Y: the delta header carries the exact counts (${JSON.stringify(yDelta?.stats)})`);
+    check(/Full diff/i.test(yDelta?.full ?? "") && /includes the Δ above/.test(yDelta?.full ?? ""),
+      `Y: the main diff is labelled with its own baseline (${JSON.stringify(yDelta?.full)})`);
     await shot("23-reviewed.png");
 
     // Re-checking the box: the baseline becomes the current text, so the

@@ -261,6 +261,16 @@ HEAD; the delta is a second baseline, so it gets its own block, its own
 red/green and no overlay. Re-reviewing moves the baseline to the current text
 (the block disappears); unmarking forgets it.
 
+**The delta reads as a delta (0.26.0).** The block answers ONE question, so it
+shows the changed hunks only: the inner file header is off (the section's own
+header already names the file) and the "N unmodified lines" separators are gone
+(`hunkSeparators: "simple"`), while the block's own header names it and carries
+the exact `+N −M` hunk counts. A neutral bar then marks where the main diff
+starts — **Full diff · All changes vs HEAD**, or "The whole turn"/"The whole
+commit" — and says it repeats the Δ above. The reader gets "what changed since
+last review" first and "the whole file against its base" second, instead of two
+look-alike diffs stacked with no boundary.
+
 **The delta cannot silently disappear (0.22.1).** Two holes closed. (1) The
 light turn payload now carries `contentRev` per deferred file — the app's
 write count (`w:`), a commit blob's hash (`c:`), or a dirty/outside file's

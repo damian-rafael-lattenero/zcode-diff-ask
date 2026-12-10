@@ -3971,6 +3971,20 @@ function dropSinceReview(entry) {
   entry.reviewFd = null;
   entry.reviewBox?.remove();
   entry.reviewBox = null;
+  entry.fullDiffHead?.remove();
+  entry.fullDiffHead = null;
+}
+
+// The bar above the MAIN diff (0.26.0): its baseline is not the review — it is
+// HEAD, the whole turn or the whole commit — so the delta above is repeated
+// inside it. Naming both the baseline and that repetition is what turns two
+// stacked diffs into "new lines first, whole picture next".
+function fullDiffHint() {
+  const base =
+    mode === "turns" ? "The whole turn" :
+    mode === "commits" ? "The whole commit" :
+    "All changes vs HEAD";
+  return `${base} · includes the Δ above`;
 }
 
 // The delta's CURRENT side (0.22.1): the content this view shows when it
@@ -4014,16 +4028,32 @@ async function hydrateSinceReview(entry) {
   box.className = "since-review";
   const boxHead = document.createElement("div");
   boxHead.className = "sr-head";
-  boxHead.innerHTML = `<span class="sr-title">Since you reviewed</span><span class="sr-hint">reviewed → current</span>`;
+  boxHead.innerHTML = `
+    <span class="sr-title">Δ Changed since your review</span>
+    <span class="sr-stats" hidden></span>
+    <span class="sr-hint">Only what changed after you checked this file.</span>`;
   box.appendChild(boxHead);
   const host = document.createElement("diffs-container");
   box.appendChild(host);
   entry.section.insertBefore(box, entry.body);
+  // The main diff below answers a DIFFERENT question (the whole file against
+  // HEAD, the turn or the commit), so it repeats the delta inside a bigger
+  // picture. A small bar names it right where the eye crosses over.
+  const fullHead = document.createElement("div");
+  fullHead.className = "full-diff-head";
+  fullHead.innerHTML = `<span class="fd-title">Full diff</span><span class="fd-hint"></span>`;
+  fullHead.querySelector(".fd-hint").textContent = fullDiffHint();
+  entry.section.insertBefore(fullHead, entry.body);
   const fd = new FileDiff({
     themeType: theme,
     diffStyle: "unified",
     lineHoverHighlight: "disabled",
-    hunkSeparators: "line-info",
+    // The delta answers ONE question — what changed since the review — so it
+    // shows the changed hunks only. No inner file header (the section's own
+    // header names the file) and no "N unmodified lines" banners: those made
+    // the delta read as a second file and buried the few lines that matter.
+    disableFileHeader: true,
+    hunkSeparators: "simple",
     collapsedContextThreshold: 4,
     // Same policy as the main diff: a baseline can now reach 1M chars, and
     // the whole delta must never enter pierre's tokenizer (the ~800 ms stall
@@ -4032,6 +4062,7 @@ async function hydrateSinceReview(entry) {
   });
   entry.reviewFd = fd;
   entry.reviewBox = box;
+  entry.fullDiffHead = fullHead;
   const lang = (() => {
     const l = langIdOf(f);
     return l && isColorable(l) ? l : undefined;
@@ -4042,6 +4073,17 @@ async function hydrateSinceReview(entry) {
     newFile: { name: f.path, contents: current, lang },
   });
   fd.setThemeType(theme);
+  // The counts are pierre's own hunk stats, not a second diff: they label the
+  // block with its exact size (+N −M) so the header itself answers "how much".
+  const stats = (fd.fileDiff?.hunks ?? []).reduce(
+    (a, h) => ({ add: a.add + h.additionLines, del: a.del + h.deletionLines }),
+    { add: 0, del: 0 },
+  );
+  if (stats.add || stats.del) {
+    const statsEl = boxHead.querySelector(".sr-stats");
+    statsEl.hidden = false;
+    statsEl.innerHTML = `<span class="sr-add">+${stats.add}</span> <span class="sr-del">−${stats.del}</span>`;
+  }
 }
 
 function hydrateFileDiff(entry) {

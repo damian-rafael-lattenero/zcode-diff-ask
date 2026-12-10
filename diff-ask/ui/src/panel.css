@@ -175,17 +175,46 @@ button.ghost { background: transparent; }
   overflow: hidden;
 }
 .since-review .sr-head {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  padding: 5px 10px;
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 1px 10px;
+  padding: 6px 10px;
   font-size: 11px;
   color: var(--warn);
   border-bottom: 1px solid color-mix(in srgb, var(--warn) 25%, var(--border));
 }
 .since-review .sr-title { font-weight: 700; }
-.since-review .sr-hint { color: var(--muted); }
+.since-review .sr-stats {
+  justify-self: end;
+  font-family: ui-monospace, Menlo, monospace;
+  font-weight: 700;
+}
+.since-review .sr-stats[hidden] { display: none; }
+.since-review .sr-add { color: var(--chip-add); }
+.since-review .sr-del { color: var(--chip-del); }
+.since-review .sr-hint { grid-column: 1 / -1; color: var(--muted); }
+/* The bar where the main diff starts (0.26.0): it names the second baseline
+   and says the Δ above is repeated inside it. Neutral on purpose — amber
+   stays the delta's, the file's own diff keeps the normal look. */
+.full-diff-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 10px 10px 0;
+  padding: 6px 10px 0;
+  border-top: 1px dashed color-mix(in srgb, var(--muted) 35%, var(--border));
+  font-size: 11px;
+  color: var(--muted);
+}
+.full-diff-head .fd-title {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text);
+}
 .file.collapsed .since-review { display: none; }
+.file.collapsed .full-diff-head { display: none; }
 .file.collapsed .chev { transform: rotate(-90deg); }
 .file.collapsed .file-body { display: none; }
 .file.collapsed .file-head { border-bottom: none; }

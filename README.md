@@ -46,7 +46,7 @@ In-depth docs:
   timings, how the e2e rig with a real mouse works, and the pits we kept
   learning from.
 
-## What's in it (state 0.11.0)
+## What's in it (state 0.26.0)
 
 | Feature | Where |
 |---|---|
@@ -76,6 +76,7 @@ In-depth docs:
 | **Word boxes ride the scroll** (0.23.1): the green/red word boxes and the amber painted stripes are light-DOM layers anchored to the file body, but the rows scroll horizontally inside Pierre's `[data-code]` — scrolling moved the words and left the boxes behind. The layers now paint in the scroller's content space and are translated by its offset on every scroll, so a box stays on its word at any scroll position | `syncOverlayScroll` + `overlayBaseRect` (panel) |
 | **A turn is the turnId, whole** (0.24.0): a mid-turn steer — soft ("⏳") or cut-and-continue ("⚡") — keeps ZCode's turn running and every checkpoint of it carries the opening message's turnId, so it is the SAME turn: prompt = opener, reply = the final answer (the steer's when there was one), files = everything the turn wrote. The span is the turn's own messages (opener → final answer), which is also what makes an agent spawned before the parent's first write belong to the turn; a delegation-only turn is listed by its agents' files. The Turns tab is now the WHOLE app's history — each row carries its task label, so the bot mirror's turns and background-task turns are visible from any task. A stopped turn (`turnResult: cancelled`) asks "same turn or new?" in its row; "same" folds the session's next turn into it (pure fold, M1–M5) | `appTurnRecords`/`appTurnRecordsAll` (app-store) + `mergeTurnSources` (server) + `turn-continuations.mjs` (pure) + `merge_turns` (tool) + the row's buttons |
 | **A turn ends when you say so** (0.25.0): a Diff Ask turn is a CHAIN of ZCode turns — the next prompt CONTINUES the open turn by default (its files, span and final answer join the row), and every new start asks "same turn or new?" in the row. A fixed **＋ New turn** button cuts at the press instant: everything already started stays in the previous turn (a running turn is atomic and stays whole there), the next prompt opens a new one. The Stop question is now one case of the same boundary; a persisted epoch keeps pre-upgrade history split, and a decision and a cut resolve by "the later one wins" (pure laws K1–K7) | `turn-continuations.mjs` (pure fold) + `turnState`/`pendingBoundary` (server) + `start_new_turn`/`merge_turns` (tools) + the modebar button + the row's buttons |
+| **The Δ reads as a Δ, not as a second file** (0.26.0): a file that changed after its review shows ONLY the changed hunks — no inner filename header, no "N unmodified lines" banners — under a header that names the block and its exact size (+N −M). The main diff below is labelled **Full diff · All changes vs HEAD · includes the Δ above**, so "what changed since last time" comes first and the whole picture second | `hydrateSinceReview` + `fullDiffHint` (panel) + `panel.css` |
 | **Δ never silently missing** (0.23.4): the baseline cap was 200k chars while a turn's checkpoint text has no reader cap (the working view's reader stops at 300k), so a reviewed big file kept its mark but no baseline — the box cleared on the next change and the delta could never appear. The cap is now 1M chars (0.23.5; the 256 MB store budget is the real bound), a mark found without a baseline (a pre-0.22.0 mark, too) is backfilled from the text it names on the next payload, a kept file section re-runs `hydrateSinceReview` so a delta that could not mount retries, and the delta's diff carries the main diff's tokenizer cap so a big pair never stalls | `MAX_SNAPSHOT_CHARS` (review-store) + backfill in `annotateReviewedFiles`/`annotateReviewedTurnEntries` + `emitFileSection`/`hydrateSinceReview` (panel) |
 | **Typing and reading stay put** (0.23.6): a live write could re-hang the composer at the section's end (losing its body coordinates) and shift the line being read. While a composer holds the keyboard the reactive render stands down; on blur the deferred render re-anchors each draft by its row TEXT inside its own `.file-body`; and `renderAll` keeps the first visible row at the same screen offset across insertions/deletions above it | `composerFocused`/`replayComposerRefresh` + `rowForAnchor` + `captureReadAnchor` (panel) |
 | Revert per line (right rail), per selection, per file | `revertLines` (lib) |
@@ -135,12 +136,12 @@ Key decisions (summary; the detail with the why in
 
 | Level | What | Count | Time |
 |---|---|---|---|
-| Unit | pure lib.js + MCP server (with real git repos in tmp) | 255 | **~20 s** |
+| Unit | pure lib.js + MCP server (with real git repos in tmp) | 280 | **~16 s** |
 | Integration | lib → `write_file` → `git diff` closes the circuit in a real tmp repo | (inside unit) | — |
-| E2E | real Chromium + CDP, **real mouse and keyboard**, real dist panel + real server, every revert verified with git | 264 checks | **~2 min** (the mega-commit section adds the render of 600 sections) |
+| E2E | real Chromium + CDP, **real mouse and keyboard**, real dist panel + real server, every revert verified with git | 300+ checks | **~2 min** (the mega-commit section adds the render of 600 sections) |
 
 ```bash
-npm test          # 255 unit + integration (~20 s)
+npm test          # 280 unit + integration (~16 s)
 npm run test:e2e  # full rig with a real mouse (~2 min)
 ```
 
