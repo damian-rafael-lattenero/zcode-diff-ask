@@ -2588,13 +2588,11 @@ console.error("    viewport:", JSON.stringify(await evalJs(`({iw: innerWidth, ih
     check(/e2e-w-panel/.test(rc1), "W: the sticky sid stayed on the panel's task (like the app)");
     sendTurnEvent({ type: "prompt", sid: "e2e-w-work", cwd: REPO, prompt: "W turn of the OTHER task", at: new Date().toISOString() });
     sendTurnEvent({ type: "stop", sid: "e2e-w-work", cwd: REPO, reply: "W trabajo hecho", at: new Date(Date.now() + 1000).toISOString() });
-    // Since 0.24.0 the Turns tab is the whole app's history: the panel's task
-    // SEES the other task's turn (labelled) — but it is never its LIVE row,
-    // and `latest` never falls into another task's turn.
+    // Since 0.27.0 every conversation has its OWN turns: the panel's task
+    // NEVER sees the other task's turn — and `latest` never falls into it.
     const scoped = await postTool("list_turns", {}, { "com.zcode/request-context": { session_id: "e2e-w-panel" } });
     const foreignRow = (scoped.turns ?? []).find((t) => String(t.prompt).includes("W turn of the OTHER task"));
-    check(Boolean(foreignRow), "W: the other task's turn is visible in the all-tasks history");
-    check(Boolean(foreignRow) && !foreignRow.isLive, "W: …but it is never the panel task's LIVE row");
+    check(!foreignRow, "W: the other task's turn is NOT in the panel task's list");
     const latest = await postTool("get_turn_diff", { turn: "latest" }, { "com.zcode/request-context": { session_id: "e2e-w-panel" } });
     check(latest?.error === "no_turns", "W: the panel task's `latest` stays its own (it has no turns)");
     // …and the recording HAPPENED: the other task's own scoped read sees it.

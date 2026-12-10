@@ -5168,12 +5168,12 @@ function renderTurns() {
   const count = document.createElement("span");
   count.className = "turns-count";
   count.textContent = turnsState.total
-    ? `${turnsState.total} turn${turnsState.total === 1 ? "" : "s"} · showing ${turnsState.list.length}${turnsState.sessionFilter ? "" : " (all tasks)"}`
+    ? `${turnsState.total} turn${turnsState.total === 1 ? "" : "s"} · showing ${turnsState.list.length}`
     : "";
   const clear = document.createElement("button");
   clear.className = "ghost danger";
   clear.textContent = "🗑 Delete all";
-  clear.title = "Delete ALL turns (global, every session)";
+  clear.title = "Delete all turns of this conversation";
   clear.onclick = () => {
     if (clear.dataset.armed) {
       callTool("clear_turns", {})
@@ -5182,7 +5182,7 @@ function renderTurns() {
       return;
     }
     clear.dataset.armed = "1";
-    clear.textContent = "Sure? DELETE EVERYTHING";
+    clear.textContent = "Sure? DELETE THESE TURNS";
     setTimeout(() => {
       delete clear.dataset.armed;
       clear.textContent = "🗑 Delete all";
@@ -5197,7 +5197,7 @@ function renderTurns() {
     if (turnsLoading) return paintListSkeleton(root, "turns");
     const st = document.createElement("div");
     st.className = "state";
-    st.textContent = "No turns yet. A turn starts at its first prompt and keeps absorbing the next ones until you press 'New turn': each row lists every file it wrote — every task's turns appear here, labeled with its task.";
+    st.textContent = "No turns yet. A turn starts at its first prompt and keeps absorbing the next ones until you press 'New turn': each row lists every file it wrote.";
     root.appendChild(st);
     return;
   }
