@@ -136,15 +136,17 @@ power is `git` + `fs.watch`.
   checkpoint of its own is listed when a checkpointed descendant sits under it
   and its spawn time is inside the span (the delegation-only turn, e.g. a
   background wake-up that only spawned agents).
-  **The list is the whole app's.** `appTurnRecordsAll` derives every top-level
-  session's turns from ONE store read (incremental: a per-session cache keyed
-  by that session's checkpoint and message aggregates, so a running turn
-  re-reads one session instead of 140k messages), and `listTurns` merges them
-  with the tap records. Each row carries its session title as the task label —
-  the bot mirror's session (`~/.zcode/bot-kotlin/state/last-prompt.json` names
-  it) and a background-task session are as visible as the current task's. The
-  calling sid still decides which open lane is the live row and `latest`'s
-  fallback; it never filters the list.
+  **Every conversation lists only its own turns (0.27.0).** The Turns tab is
+  the calling session's history: `listTurns` reads it through
+  `sessionTurnsAsync(sid)` — the tap's records for that sid plus
+  `appTurnRecords({sid})`, merged and folded — so another task's turn is never
+  listed, opened, deleted or merged from here (the tool answers `unknown_turn`
+  for a foreign id). Each row still carries its session title as the task
+  label, which is now the same task by construction. The identity-less global
+  read (`appTurnRecordsAll`, every top-level session) remains only for the
+  CLI, the tests and the e2e rig, where there is no conversation to scope to.
+  The per-session cache is keyed by that session's checkpoint and message
+  aggregates, so a running turn re-reads one session instead of 140k messages.
   **The owner owns the boundary (0.25.0).** A Diff Ask turn is a CHAIN of
   atomic app turns, not one turnId. From `joinFromMs` (the first run of this
   version, persisted in `turn-decisions.json`), an unanswered boundary
@@ -628,6 +630,15 @@ never to the section's end. `refresh()` also drops an in-flight payload if a
 composer takes focus while it is being read. `.file-body` is always
 `position: relative` — the coordinate space of the composer and of every
 overlay layer.
+
+**The box is always whole.** The file card clips its own overflow (rounded
+corners and the frozen head), and `.file-body` is the composer's containing
+block, so a draft hung under the LAST rows of a file used to be cut by the
+card's bottom edge: the head showed, the textarea did not. `reserveComposerRoom`
+adds ONE in-flow spacer to the body, sized so the card's bottom plus its gap
+falls inside the section; `composerRoomObserver` re-measures when the card grows
+(the textarea's resize handle), and closing the draft releases the room. A live
+refresh re-hangs the draft and reserves again against the fresh rows.
 
 **The reader's line is a scroll anchor.** `renderAll()` captures the first row
 visible at the top of `#root` (path + row text + screen offset) before the

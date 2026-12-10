@@ -422,13 +422,16 @@ test("session filter: list/build scoped to the env, foreign prompt does not inte
     sendEvent({ type: "stop", sid: "sA", cwd: A, reply: "ok A", at: new Date(T0 + 35_000).toISOString() });
     await processInbox();
     const list = (await listTurns());
-    // 0.24.0: the Turns tab is the whole app's history. The scoped identity
-    // still decides `latest`/suggest and the LIVE row, never the list.
-    assert.equal(list.count, 2, "the list holds sA's turn and sF's finished one");
+    // 0.27.0: the Turns tab is the CALLING conversation's history. sF's turn
+    // is not sA's, so it never appears in sA's list — and the scoped identity
+    // also decides `latest`/suggest and the LIVE row.
+    assert.equal(list.count, 1, "only sA's turn is in sA's list");
     assert.equal(list.sessionFilter, "sA");
     assert.equal(list.turns[0].prompt, "own turn");
     assert.equal(list.turns[0].isLive, false);
     assert.equal(list.turns[0].interrupted, false, "the foreign prompt did NOT mark the turn as interrupted");
+    assert.equal(list.turns.some((t) => String(t.prompt).includes("ajeno")), false,
+      "no foreign turn leaks into the scoped list");
     const d = await buildTurnDiff(list.turns[0].id);
     assert.equal(d.error, undefined);
     assert.equal(d.turn.prompt, "own turn");
@@ -436,17 +439,17 @@ test("session filter: list/build scoped to the env, foreign prompt does not inte
     assert.equal((await suggestWorkspace()).turnId, list.turns[0].id, "suggest is scoped too");
 
     // the foreign lane closes on its OWN stop and records — even while this
-    // server's sticky sid stays sA. Recording is session-agnostic; only the
-    // scoped READS (latest, suggest) pin a task.
+    // server's sticky sid stays sA. Recording is session-agnostic; the scoped
+    // READS never show it to sA.
     sendEvent({ type: "stop", sid: "sF", cwd: B, reply: "ajeno cerrado", at: new Date(T0 + 36_000).toISOString() });
     await processInbox();
-    assert.equal((await listTurns()).count, 3, "the foreign turn joins the history, not the sA lane");
+    assert.equal((await listTurns()).count, 1, "the foreign turn is recorded, never in the sA list");
     assert.ok(list.turns.every((t) => !t.isLive || String(t.prompt).includes("own turn")), "no foreign turn is live in sA's panel");
 
     // scoped clear: wipes ONLY sA's turns; sF's stay on disk
     const cleared = await clearTurns();
     assert.equal(cleared.scoped, "sA");
-    assert.equal((await listTurns()).count, 2, "sA's turn is gone, the foreign ones stay");
+    assert.equal((await listTurns()).count, 0, "sA's turn is gone");
     process.env.ZCODE_SESSION_ID = "";
     assert.equal((await listTurns()).count, 2, "without filter: BOTH of sF's turns survived the scoped clear");
 
@@ -602,19 +605,24 @@ test("0.10.8 regression (live failure): the _meta sticky sid NEVER drops another
     sendEvent({ type: "stop", sid: "sWork", cwd: A, reply: "trabajo hecho", at: new Date(T0 + 5_000).toISOString() });
     await processInbox(); // ...and dropped this stop: the turn was LOST
 
-    // the store recorded sWork's turn anyway, and since 0.24.0 the Turns tab
-    // is the whole app's history: sPanel's panel SEES it (the bot mirror's
-    // turns are exactly as real as its own). What must never happen is the
-    // foreign turn becoming this panel's LIVE lane or its `latest`.
+    // the store recorded sWork's turn anyway, and since 0.27.0 every
+    // conversation has its OWN turns: sPanel's panel must NOT see sWork's
+    // turn. What must never happen is the foreign turn becoming this
+    // panel's LIVE lane, its `latest`, or a row it can open/delete.
     const panelList = await listTurns();
-    assert.equal(panelList.count, 1, "the other task's turn is visible");
-    assert.equal(panelList.turns[0].isLive, false, "but it is not sPanel's live row");
+    assert.equal(panelList.count, 0, "the other task's turn is NOT visible");
     assert.equal((await buildTurnDiff("latest", { sid: "sPanel" })).error, "no_turns",
       "sPanel's latest never falls into another task's turn");
     // the PANEL's explicit-scope read (turn://list?sid=…): its own task.
     const panelView = await listTurns({ sid: "sWork" });
     assert.equal(panelView.count, 1, "the read with an explicit sid sees ITS task");
     assert.equal(panelView.sessionFilter, "sWork");
+    const foreignTurn = panelView.turns[0].id;
+    assert.equal((await buildTurnDiff(foreignTurn, { sid: "sPanel" })).error, "unknown_turn",
+      "another task's turn id does not resolve here");
+    assert.equal((await deleteTurn(foreignTurn, {})).error, "unknown_turn",
+      "another task's turn cannot be deleted from here");
+    assert.equal((await listTurns({ sid: "sWork" })).count, 1, "and it survived the attempt");
     process.env.ZCODE_SESSION_ID = "sWork";
     const list = await listTurns();
     assert.equal(list.count, 1, "sWork's turn EXISTS despite the foreign sticky sid");

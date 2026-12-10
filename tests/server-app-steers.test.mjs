@@ -178,7 +178,7 @@ test("a delegation-only turn (no own checkpoint) is listed by its agent's files 
   assert.equal(row.fileCount, 1, "with the agent's file");
 });
 
-test("the list spans tasks and labels each row (T7)", async () => {
+test("each conversation lists ONLY its own turns (T7, 0.27.0)", async () => {
   await clearTurns();
   const store = createAppStore(fs.mkdtempSync(path.join(os.tmpdir(), "da-steers-store-")));
   Object.assign(process.env, store.env);
@@ -199,13 +199,30 @@ test("the list spans tasks and labels each row (T7)", async () => {
   store.answer(sidB, T + 7000, pb, "B done", { turnId: "turn_TB" });
   store.close();
 
-  const list = await listTurns({ sid: sidA });
-  const ids = list.turns.map((t) => t.id);
-  assert.ok(ids.includes("turn_TB"), `the other task's turn is listed (${ids.join(", ")})`);
-  const rowB = list.turns.find((t) => t.id === "turn_TB");
-  assert.equal(rowB.task, "bot mirror kotlin", "the row names its task");
-  assert.equal(rowB.fileCount, 1);
-  assert.equal(list.turns.find((t) => t.id === "turn_TA").task, "task A");
+  const listA = await listTurns({ sid: sidA });
+  const idsA = listA.turns.map((t) => t.id);
+  assert.deepEqual(idsA, ["turn_TA"], `only A's turn is A's list (${idsA.join(", ")})`);
+  assert.equal(listA.turns[0].task, "task A", "the row names its task");
+  assert.equal(listA.turns[0].fileCount, 1);
+
+  const listB = await listTurns({ sid: sidB });
+  const idsB = listB.turns.map((t) => t.id);
+  assert.deepEqual(idsB, ["turn_TB"], `only B's turn is B's list (${idsB.join(", ")})`);
+  assert.equal(listB.turns[0].task, "bot mirror kotlin", "the row names its task");
+  assert.equal(listB.turns[0].fileCount, 1);
+
+  // Another conversation's turn is not readable, deletable or mergeable from here.
+  assert.equal((await buildTurnDiff("turn_TB", { sid: sidA })).error, "unknown_turn",
+    "A cannot open B's turn");
+  process.env.ZCODE_SESSION_ID = sidA;
+  try {
+    assert.equal((await deleteTurn("turn_TB", {})).error, "unknown_turn", "A cannot delete B's turn");
+    assert.equal((await mergeTurns({ turn: "turn_TB", same: true })).error, "unknown_turn",
+      "A cannot answer B's turn question");
+  } finally {
+    process.env.ZCODE_SESSION_ID = "";
+  }
+  assert.equal((await listTurns({ sid: sidB })).turns.length, 1, "B's turn survived A's attempts");
 });
 
 test("deleteTurn removes the whole steered turn, not a segment", async () => {

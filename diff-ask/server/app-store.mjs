@@ -270,7 +270,7 @@ function repliesOfMessages(db, sid, userMessageIds) {
 // Incremental reads: one entry per session, keyed by everything the answer
 // depends on (checkpoint count/last stamp, message count/last edit, title,
 // workspace). A new write in ONE session re-reads that session; browsing
-// another task never pays for it again (0.24.0, the all-tasks Turn tab).
+// another task never pays for it again (0.24.0).
 const sessionTurnCache = new Map(); // sid → { key, records }
 const SESSION_CACHE_MAX = 400;
 
@@ -499,7 +499,7 @@ function recordsForSessionCached(db, session, maps) {
  * it (no session row, no turn, no sqlite). Each record matches the tap's
  * shape: id (the app's turnId), sid, workspace, prompt, reply, startedAt,
  * stoppedAt, source:"app" — plus `cancelled` (the user stopped it) and
- * `taskTitle` (the session's title, for the all-tasks list).
+ * `taskTitle` (the session's title, for the turn's task label).
  *
  * Cost: one query for the changed session only (the cache key is the
  * session's checkpoint and message aggregates), then the batched text reads.
@@ -531,8 +531,10 @@ export async function appTurnRecords({ sid }) {
 
 /**
  * Every top-level session's turn records, newest first, from ONE store read —
- * the Turns tab is the history of the whole app, not only the calling task
- * (0.24.0). Subagent sessions never appear on their own: their checkpoints are
+ * the identity-less global mode (CLI, tests, the e2e rig) where there is no
+ * conversation to scope to. A panel always knows its sid and reads its own
+ * session (appTurnRecords), so another task's turns never enter its list
+ * (0.27.0). Subagent sessions never appear on their own: their checkpoints are
  * the parent turn's files (appTurnFiles). A delegation-only turn (no
  * checkpoint of its own, agents wrote) is included because the session
  * qualifies through a checkpointed descendant.

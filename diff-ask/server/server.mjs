@@ -1663,7 +1663,7 @@ function pendingBoundary(rec, live, state) {
 // The tap's record and the app's record of the same turn are two witnesses of
 // ONE unit: the tap brings the stable id, the prompt and the hook's reply; the
 // app brings the exact cancelled marker (the Stop question), the task title
-// (the all-tasks list) and an exact stop. A tap record is enriched by the app
+// (the turn's task label) and an exact stop. A tap record is enriched by the app
 // record of the SAME session whose window overlaps it; an app record no tap
 // covers stands on its own (background-task turns never fire the prompt hook).
 function mergeTurnSources(tap, app) {
@@ -1720,16 +1720,31 @@ function isRunningRecord(rec, live) {
   return (Date.parse(rec.stoppedAt ?? "") || 0) > live.startMs + 2000;
 }
 
-// The Turns tab is the history of the whole app (0.24.0): every task's turns,
-// not only the calling session's (the bot mirror drives its own session, and
-// its turns are exactly as real as a desktop prompt's). liveSid excludes that
-// session's running turn — the panel already shows it as the live row.
+// The identity-less read (CLI, tests, the e2e rig): every task's turns. The
+// app panel always knows its sid, so it never takes this path.
 async function allTurnsAsync({ liveSid = "" } = {}) {
   const tap = readTurnFiles();
   const app = (await appTurnRecordsAll()) ?? [];
   const live = liveSid ? liveLane(liveSid) : null;
   const raw = mergeTurnSources(tap, app);
   return foldTurnDecisions(live ? raw.filter((r) => !isRunningRecord(r, live)) : raw)
+    .filter((t) => !isDeletedTurn(t))
+    .sort((a, b) => Date.parse(b.stoppedAt) - Date.parse(a.stoppedAt));
+}
+
+// The Turns tab is the CALLING conversation's history (0.27.0): every row is
+// this session's own turn — the tap's and the app's — and another task's turn
+// is not this conversation's, so it is never listed, opened or deleted from
+// here. The running turn is the live row: excluded before the fold, exactly
+// as the panel renders it. No sid = no conversation to scope, so the global
+// read above keeps the CLI/tests behavior.
+async function sessionTurnsAsync(scopeSid) {
+  const sid = scopeSid || currentSid();
+  if (!sid) return allTurnsAsync({ liveSid: liveLane("")?.sid ?? "" });
+  const live = liveLane(sid);
+  const raw = mergeTurnSources(sidTurns(sid), (await appTurnRecords({ sid })) ?? []);
+  const ended = live ? raw.filter((r) => !isRunningRecord(r, live)) : raw;
+  return foldTurnDecisions(ended)
     .filter((t) => !isDeletedTurn(t))
     .sort((a, b) => Date.parse(b.stoppedAt) - Date.parse(a.stoppedAt));
 }
@@ -2036,11 +2051,11 @@ async function buildTurnBundle(id, { workspace = activeWorkspace, resolveFocus =
         };
     rec = { id: "latest", workspace: lane.cwd, prompt: lane.prompt, reply: "", startedAt, stoppedAt };
   } else {
-    // Every task's turns: a turn opened in another session (the bot mirror,
-    // a background wake-up) is a real turn and its id must resolve here. The
-    // panel's own running turn is the live row, never a folded member — the
-    // same exclusion listTurns used to count its files.
-    const saved = await allTurnsAsync({ liveSid: liveLane(sid)?.sid ?? "" });
+    // This conversation's turns only (0.27.0): an id from another task does
+    // not resolve here — it is not this conversation's turn, and the panel
+    // must not show it. The calling session's running turn is the live row,
+    // never a folded member — the same exclusion listTurns counts files with.
+    const saved = await sessionTurnsAsync(sid);
     // A turnId inside a chain resolves to the chain: the fork's end-of-turn
     // file click names the CONTRIBUTION's turnId, and folding it must not make
     // the click land on "unknown turn".
@@ -2296,13 +2311,13 @@ export async function listTurns({ skip = 0, limit = TURN_PAGE, sid: scopeSid } =
   // scopeSid: the panel's EXPLICIT task (turn://list?sid=…) — resources/read
   // carries no request context, and the cached sid is whoever called any
   // tool last; the panel's view must follow ITS OWN task, always (0.10.8).
-  // The LIST is every task's history (0.24.0); the sid only decides which open
-  // turn is "live" for this panel.
+  // The LIST is that conversation's history (0.27.0): another task's turns
+  // never appear here, and the sid also decides which open turn is "live".
   const sid = scopeSid || currentSid();
   const live = await liveTurn(sid);
-  // The running turn of THIS panel's session is the live row (allTurnsAsync
-  // excludes it before the fold); every other task's turns are plain history.
-  const recs = await allTurnsAsync({ liveSid: live?.sid ?? "" });
+  // The running turn of THIS conversation is the live row (sessionTurnsAsync
+  // excludes it before the fold); every listed record is a closed turn of it.
+  const recs = await sessionTurnsAsync(sid);
   const total = recs.length + (live ? 1 : 0);
   const from = Math.max(0, Math.min(Number(skip) || 0, total));
   const lim = Math.max(1, Math.min(Number(limit) || TURN_PAGE, 100));
@@ -2411,8 +2426,9 @@ export async function turnStatus({ sid: scopeSid } = {}) {
 
 export async function deleteTurn(id, { workspace = activeWorkspace } = {}) {
   await inboxLane.catch(() => {}); // no in-flight finalize may resurrect the file
-  const liveSid = currentSid();
-  const rec = (await allTurnsAsync({ liveSid })).find((t) => t.id === id);
+  // Scoped (0.27.0): an id from another conversation is unknown here, so no
+  // task can delete the turn of a task it is not.
+  const rec = (await sessionTurnsAsync(currentSid())).find((t) => t.id === id);
   if (!rec) return { error: "unknown_turn", message: `I could not find turn "${id}".` };
   try {
     fs.rmSync(path.join(TURNS2_DIR, `${rec.id}.json`), { force: true });
@@ -2420,7 +2436,7 @@ export async function deleteTurn(id, { workspace = activeWorkspace } = {}) {
   // A turn the app derived has no tap file: the tombstone (by window) hides it
   // and any tap record of the same window, so neither representation comes back.
   tombstoneTurn(rec);
-  return { ok: true, remaining: (await allTurnsAsync({ liveSid })).length };
+  return { ok: true, remaining: (await sessionTurnsAsync(currentSid())).length };
 }
 
 /**
@@ -2432,7 +2448,9 @@ export async function deleteTurn(id, { workspace = activeWorkspace } = {}) {
  */
 export async function mergeTurns({ turn, same = false } = {}) {
   const liveSid = currentSid();
-  const rec = (await allTurnsAsync({ liveSid })).find((t) => t.id === String(turn ?? ""));
+  // Scoped (0.27.0): the question is answered inside the conversation that
+  // owns the turn — a foreign id is unknown, never a decision on its chain.
+  const rec = (await sessionTurnsAsync(liveSid)).find((t) => t.id === String(turn ?? ""));
   if (!rec) return { error: "unknown_turn", message: `I could not find turn "${turn}".` };
   const state = turnState();
   const pending = pendingBoundary(rec, liveSid ? liveLane(liveSid) : null, state);
@@ -2935,7 +2953,7 @@ const TOOLS = [
   {
     name: "list_turns",
     description:
-      "List recorded turns (newest first, paginated in small pages — use skip to page deeper). A Diff Ask turn is a CHAIN of ZCode turnIds: it starts at the first prompt and continues through every following prompt until the owner says 'new' — a mid-turn steer stays in the SAME atomic turn. The list spans EVERY session — the bot mirror's turns and background-task turns included — and each row carries its task label; the OPEN turn of the calling session is the live row. Each entry: id, startedAt/stoppedAt, a PREVIEW of the prompt and the reply, the task, how many repos/worktrees were touched and how many files changed; needsTurnDecision marks the open turn whose newest new start waits for 'same or new?'. The first entry may be the OPEN turn (isLive); call get_turn_diff for the full prompt and its files.",
+      "List recorded turns of THIS conversation (newest first, paginated in small pages — use skip to page deeper). A Diff Ask turn is a CHAIN of ZCode turnIds: it starts at the first prompt and continues through every following prompt until the owner says 'new' — a mid-turn steer stays in the SAME atomic turn. Each conversation has its own turns: another task's turns never appear here. The OPEN turn of the calling session is the live row. Each entry: id, startedAt/stoppedAt, a PREVIEW of the prompt and the reply, the task, how many repos/worktrees were touched and how many files changed; needsTurnDecision marks the open turn whose newest new start waits for 'same or new?'. The first entry may be the OPEN turn (isLive); call get_turn_diff for the full prompt and its files.",
     inputSchema: {
       type: "object",
       properties: {
@@ -2948,7 +2966,7 @@ const TOOLS = [
   {
     name: "get_turn_diff",
     description:
-      "Get the diff of one turn: every commit made DURING the window and every file left dirty, across ALL repos the turn touched (agents commit per unit, often in .worktrees of other repos — paths are namespaced by repo label). 'latest' returns the open turn live; same JSON shape as get_diff. Opens the Diff Ask panel on that turn.",
+      "Get the diff of one turn of THIS conversation: every commit made DURING the window and every file left dirty, across ALL repos the turn touched (agents commit per unit, often in .worktrees of other repos — paths are namespaced by repo label). 'latest' returns the open turn live; an id from another conversation is unknown_turn. Same JSON shape as get_diff. Opens the Diff Ask panel on that turn.",
     inputSchema: {
       type: "object",
       properties: {
