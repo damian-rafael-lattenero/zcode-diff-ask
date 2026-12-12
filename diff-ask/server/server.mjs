@@ -1503,8 +1503,51 @@ export function resetRequestMetaForTests() {
   metaSid = "";
 }
 
-export function currentSid() {
+/** The host's stamp for this server: the env stamp, else the last request context. */
+export function hostSid() {
   return String(process.env.ZCODE_SESSION_ID ?? "").trim() || metaSid;
+}
+
+// The panel's CLAIMED conversation (0.27.2): a panel surface can outlive its
+// conversation, so the host keeps stamping the surface's old session on every
+// call. When the handshake follows the workspace's live turn it claims that
+// session here — a binding stronger than the host stamp, so later tools and
+// reads answer for what is on screen.
+let claimedSid = "";
+
+/** The conversation this server serves: the panel's claim, else the host's. */
+export function boundSid() {
+  return claimedSid || hostSid();
+}
+
+/** Tests only: drop every open lane (the boot heal must not resurrect them). */
+export function resetOpenTurnsForTests() {
+  openTurns.clear();
+  bootHealed = true;
+}
+
+/** Tests only: forget the panel's claim. */
+export function resetClaimedSessionForTests() {
+  claimedSid = "";
+}
+
+// The session a CONVERSATION-scoped read serves (0.27.2): a claimed panel
+// conversation wins outright; otherwise the explicit task when it is running,
+// else the workspace's NEWEST live conversation, else the explicit task. A
+// specific turn id never goes through this: that record belongs to its own
+// session, and resolving it elsewhere would lose history.
+function servedSid(scopeSid) {
+  if (claimedSid) return claimedSid;
+  const sid = scopeSid || hostSid();
+  if (!sid) return "";
+  if (liveLane(sid)) return sid;
+  const live = liveTurnFor(openTurns, activeWorkspace);
+  return live ? live.sessionId : sid;
+}
+
+export function currentSid() {
+  if (claimedSid) return claimedSid; // the panel's own conversation wins outright
+  return servedSid(hostSid());
 }
 
 function sidTurns(scopeSid) {
@@ -2049,7 +2092,10 @@ async function buildTurnBundle(id, { workspace = activeWorkspace, resolveFocus =
   let rec;
   let isLive = false;
   // scopeSid: the panel's EXPLICIT task (diff://turn/<id>?sid=…) — see listTurns.
-  const sid = scopeSid || currentSid();
+  // `latest` is a CONVERSATION-scoped read (the open turn): an ended binding
+  // follows the workspace's NEWEST live conversation (0.27.2). A SPECIFIC id
+  // keeps its own session — that record is the conversation's history.
+  const sid = id === "latest" ? servedSid(scopeSid) : scopeSid || currentSid();
   // The live turn only serves THIS session (0.10.1); a foreign open turn is
   // someone else's "latest" — fall through to the saved per-session list.
   const lane = id === "latest" ? await liveTurn(sid) : null;
@@ -2350,7 +2396,10 @@ export async function listTurns({ skip = 0, limit = TURN_PAGE, sid: scopeSid } =
   // tool last; the panel's view must follow ITS OWN task, always (0.10.8).
   // The LIST is that conversation's history (0.27.0): another task's turns
   // never appear here, and the sid also decides which open turn is "live".
-  const sid = scopeSid || currentSid();
+  // An ENDED binding follows the workspace's NEWEST live conversation (0.27.2
+  // — the panel surface outlived its conversation): the list shows what the
+  // user is actually watching instead of a dead task's history.
+  const sid = servedSid(scopeSid);
   const live = await liveTurn(sid);
   // The running turn of THIS conversation is the live row (sessionTurnsAsync
   // excludes it before the fold); every listed record is a closed turn of it.
@@ -2428,7 +2477,10 @@ export async function listTurns({ skip = 0, limit = TURN_PAGE, sid: scopeSid } =
 // event and renders it as a banner in every view — the question used to live
 // only inside the turns LIST, so a user watching a turn diff never saw it.
 export async function turnStatus({ sid: scopeSid } = {}) {
-  const sid = scopeSid || currentSid();
+  // The panel's banner follows the conversation it shows (0.27.2): an ended
+  // binding still names the workspace's NEWEST live conversation, so the
+  // "same or new?" question is not lost behind a stopped task.
+  const sid = servedSid(scopeSid);
   if (!sid) return { sid: null, ask: null, newTurnAt: null };
   const live = liveLane(sid);
   const tap = sidTurns(sid);
@@ -2607,15 +2659,72 @@ export async function suggestWorkspace() {
   };
 }
 
+// Every open, top-level conversation of this workspace (0.27.2), newest
+// first. A panel surface can outlive its conversation — the host keeps
+// serving the surface's old session id — and this list is how the handshake
+// recovers the conversation in front of the owner. Child sessions (subagents,
+// workflows) never qualify: their work belongs to the parent's story.
+export function liveTurnsFor(lanes = openTurns, workspace = activeWorkspace) {
+  const raw = String(workspace ?? "");
+  if (!raw) return [];
+  const ws = path.resolve(raw);
+  const out = [];
+  for (const t of lanes.values()) {
+    if (!t?.sid || !t?.cwd) continue;
+    if (CHILD_SESSION_PREFIXES.some((p) => String(t.sid).startsWith(p))) continue;
+    if (path.resolve(String(t.cwd)) !== ws) continue;
+    out.push({
+      sessionId: t.sid,
+      prompt: t.prompt ?? "",
+      startedAt: new Date(t.startMs).toISOString(),
+    });
+  }
+  return out.sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt));
+}
+
+// The workspace's live conversation the panel follows when its OWN is gone:
+// the NEWEST prompt (the list is newest-first). Several tasks can run in one
+// workspace; the one just started is the one in front of the owner (0.27.2),
+// and the full list still rides whoami for an explicit pick.
+export function liveTurnFor(lanes = openTurns, workspace = activeWorkspace) {
+  return liveTurnsFor(lanes, workspace)[0] ?? null;
+}
+
 // Panel handshake (0.10.1): ANY tool call caches the request context's
 // session id (noteRequestMeta in the tools/call dispatch) — this cheap call
 // at panel boot is the one that teaches the server WHICH task it serves, so
 // every later turn read (even resources/read, which carries no _meta) is
 // scoped to this task.
 export function whoAmI() {
+  const host = hostSid() || null;
+  const liveConversations = liveTurnsFor(openTurns, activeWorkspace);
+  // Handshake rule (0.27.2): the host's stamp names a conversation with NO
+  // open turn — a panel surface that outlived its task. When this workspace
+  // HAS live work, the panel follows the newest conversation and the claim
+  // pins it for the server life, so every later read and tool answers for
+  // what is on screen instead of a stopped task's history. A host stamp whose
+  // conversation IS running is never moved.
+  if (!claimedSid && host && !liveLane(host) && liveConversations.length) {
+    claimedSid = liveConversations[0].sessionId;
+  }
+  const bound = boundSid() || null;
+  const served = currentSid() || null;
   return {
     ok: true,
-    sessionId: currentSid() || null,
+    // What turn reads and turn tools USE: the panel's claim, else the host
+    // stamp, with the ended-conversation fallback (0.27.2).
+    sessionId: served,
+    // The host's own stamp and the panel's claim, so the substitution is
+    // always visible, never silent.
+    hostSessionId: host,
+    claimedSessionId: claimedSid || null,
+    boundSessionId: bound,
+    boundLive: bound ? Boolean(liveLane(bound)) : Boolean(liveConversations[0]),
+    followedLive: Boolean(host && served && served !== host),
+    live: liveConversations[0] ?? null,
+    // Every live conversation of this workspace, newest first (0.27.2): one
+    // is followed automatically; the list is here for an explicit pick.
+    liveConversations,
     workspace: activeWorkspace,
     version: serverInfo.version,
   };
@@ -3418,6 +3527,10 @@ async function handleRequest(msg) {
           };
         }
         case "whoami": {
+          // The handshake reports AND follows the workspace's live work
+          // (0.27.2): drain first, so a prompt that just opened is visible
+          // to the panel at boot instead of one watcher tick later.
+          await processInbox();
           data = whoAmI();
           return {
             structuredContent: data,
