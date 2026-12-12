@@ -115,14 +115,23 @@ test("an ended binding follows the newest live conversation and pins it", async 
   assert.equal(latest.turn?.isLive, true, "'latest' is the live turn, not the dead task's last one");
   assert.equal(latest.turn?.prompt, "the live work");
 
-  // Close both lanes: the claim keeps the panel on ITS conversation (history),
+  // A later handshake follows a prompt that started AFTER the claim (the one
+  // just typed): reopening the panel lands on the conversation in front.
+  prompt("sNewer", WS, "the one just typed", T0 + 2_000);
+  await processInbox();
+  const moved = whoAmI();
+  assert.equal(moved.sessionId, "sNewer", "a newer live prompt moves the claim");
+  assert.equal(moved.claimedSessionId, "sNewer");
+
+  // Close every lane: the claim keeps the panel on ITS conversation (history),
   // instead of jumping to whichever task runs next.
   stop("sLive", WS, T0 + 10_000);
   stop("sOlder", WS, T0 + 11_000);
+  stop("sNewer", WS, T0 + 12_000);
   await processInbox();
   const after = whoAmI();
-  assert.equal(after.sessionId, "sLive", "the claim pins the conversation after its turn ends");
-  assert.equal(after.claimedSessionId, "sLive");
+  assert.equal(after.sessionId, "sNewer", "the claim pins the conversation after its turn ends");
+  assert.equal(after.claimedSessionId, "sNewer");
   assert.equal(after.liveConversations.length, 0);
   const mine = await listTurns();
   assert.equal(mine.count, 1, "the panel shows its own conversation's saved turn");

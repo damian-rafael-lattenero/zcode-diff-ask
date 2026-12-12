@@ -2699,13 +2699,19 @@ export function whoAmI() {
   const host = hostSid() || null;
   const liveConversations = liveTurnsFor(openTurns, activeWorkspace);
   // Handshake rule (0.27.2): the host's stamp names a conversation with NO
-  // open turn — a panel surface that outlived its task. When this workspace
-  // HAS live work, the panel follows the newest conversation and the claim
-  // pins it for the server life, so every later read and tool answers for
-  // what is on screen instead of a stopped task's history. A host stamp whose
+  // open turn — a panel surface that outlived its task. The panel follows the
+  // NEWEST live conversation of this workspace and claims it for the server
+  // life, so every later read and tool answers for what is on screen instead
+  // of a stopped task's history. A later handshake (the panel reopened) may
+  // move the claim to a prompt that STARTED AFTER the claimed one — the one
+  // just typed — and a dead claim is always reconsidered. A host stamp whose
   // conversation IS running is never moved.
-  if (!claimedSid && host && !liveLane(host) && liveConversations.length) {
-    claimedSid = liveConversations[0].sessionId;
+  if (host && !liveLane(host) && liveConversations.length) {
+    const newest = liveConversations[0];
+    const claimedStart = liveConversations.find((c) => c.sessionId === claimedSid)?.startedAt;
+    if (!claimedSid || !claimedStart || Date.parse(newest.startedAt) > Date.parse(claimedStart)) {
+      claimedSid = newest.sessionId;
+    }
   }
   const bound = boundSid() || null;
   const served = currentSid() || null;
